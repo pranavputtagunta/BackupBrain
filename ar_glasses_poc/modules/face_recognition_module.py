@@ -101,7 +101,7 @@ class FaceRecognitionThread(threading.Thread):
             for encoding in encodings:
                 self._known_names.append(name)
                 self._known_encodings.append(encoding)
-        self._last_seen: Dict[str, float] = {}  # name -> last RAG-trigger timestamp
+        self._last_seen: Dict[str, float] = {}  # name -> last RAG-trigger time.monotonic() reading
         self._name_streaks: Dict[str, int] = {}  # name -> consecutive processed-frame hits
         self._frame_count = 0
         self._last_faces: List[Dict[str, Any]] = []
@@ -151,7 +151,7 @@ class FaceRecognitionThread(threading.Thread):
         self._update_name_streaks(known_names_in_frame)
 
         faces: List[Dict[str, Any]] = []
-        now = time.time()
+        now = time.monotonic()
         for box, name, confidence in raw_faces:
             stable_name = name
             stable_confidence = confidence

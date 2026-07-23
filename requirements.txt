@@ -8,6 +8,7 @@ cffi==2.0.0
 charset-normalizer==3.4.7
 click==8.3.3
 colorama==0.4.6
+cryptography==49.0.0
 distro==1.9.0
 dlib==20.0.1
 face-recognition==1.3.0
@@ -15,6 +16,8 @@ face_recognition_models==0.3.0
 fastapi==0.136.0
 filelock==3.29.4
 fsspec==2026.6.0
+google-auth==2.56.0
+google-genai==2.11.0
 h11==0.16.0
 httpcore==1.0.9
 httpx==0.28.1
@@ -29,12 +32,13 @@ mpmath==1.3.0
 networkx==3.6.1
 numba==0.66.0
 numpy==2.4.4
-openai==2.44.0
 openai-whisper==20250625
 opencv-python==4.13.0.92
 packaging==26.2
 pillow==12.2.0
 platformio==6.1.19
+pyasn1==0.6.4
+pyasn1_modules==0.4.2
 pycparser==3.0
 pydantic==2.13.3
 pydantic_core==2.46.3
@@ -52,6 +56,7 @@ sounddevice==0.5.5
 starlette==0.52.1
 sympy==1.14.0
 tabulate==0.10.0
+tenacity==9.1.4
 tiktoken==0.13.0
 torch==2.12.1
 tqdm==4.68.3
