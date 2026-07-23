@@ -11,7 +11,12 @@ POC_DIR = REPO_ROOT / "ar_glasses_poc"
 sys.path.insert(0, str(POC_DIR))
 
 import config  # noqa: E402
-from modules.rag_pipeline import append_memory_event, build_context, load_memories  # noqa: E402
+from modules.rag_pipeline import (  # noqa: E402
+    _build_candidates,
+    _format_context,
+    append_memory_event,
+    load_memories,
+)
 
 
 class RagPipelineTests(unittest.TestCase):
@@ -43,18 +48,19 @@ class RagPipelineTests(unittest.TestCase):
                 config.MEMORY_SUMMARIZE_AFTER_EVENTS = original_threshold
 
     def test_build_context_includes_summaries_and_recent_conversations(self) -> None:
-        context = build_context(
-            {
-                "name": "Jane",
-                "relationship": "daughter",
-                "last_interaction": "Today",
-                "facts": ["Lives nearby"],
-                "conversation_summaries": ["Recent: talked about lunch"],
-                "recent_conversations": ["Talked about lunch"],
-            }
-        )
+        memories = {
+            "name": "Jane",
+            "relationship": "daughter",
+            "last_interaction": "Today",
+            "facts": ["Lives nearby"],
+            "conversation_summaries": ["Recent: talked about lunch"],
+            "recent_conversations": ["Talked about lunch"],
+        }
+        always, candidates = _build_candidates("jane", memories)
+        # Simulate full retrieval (no ranking/embedding) by selecting every candidate.
+        context = _format_context(always, candidates)
         self.assertIn("Conversation summaries:", context)
-        self.assertIn("Recent conversations:", context)
+        self.assertIn("Relevant recent conversations:", context)
         self.assertIn("Lives nearby", context)
 
 

@@ -511,7 +511,14 @@ def append_memory_event(
         "recent_conversations": [],
     }
 
-    conversations = list(memories.get("recent_conversations") or [])
+    # Normalize to plain text: existing entries may be old-style bare strings
+    # or richer {"text": ..., "timestamp": ...} objects (hand-authored seed
+    # data). This function only ever appends plain strings, so once touched
+    # here an entry's timestamp (if any) isn't preserved.
+    conversations = [
+        text for text, _ in (_normalize_conversation(raw) for raw in memories.get("recent_conversations") or [])
+        if text
+    ]
     if conversations and conversations[-1].strip().lower() == clean_text.lower():
         return False
 
