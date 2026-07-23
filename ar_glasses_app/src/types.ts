@@ -13,21 +13,32 @@ export interface RecognizeResponse {
   faces: Face[];
   image_width: number;
   image_height: number;
+  contract_version: string;
 }
 
 export interface PromptResponse {
   name: string;
   prompt: string;
   cached: boolean;
+  contract_version: string;
 }
 
 export interface TranscribeResponse {
   text: string;
   voiced: boolean;
+  contract_version: string;
+}
+
+export interface MemoryEventResponse {
+  accepted: boolean;
+  updated: boolean;
+  contract_version: string;
 }
 
 export interface HealthResponse {
   status: string;
+  contract_version: string;
+  auth_required: boolean;
   known_people: string[];
   whisper_ready: boolean;
   whisper_error: string | null;

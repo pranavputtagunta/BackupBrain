@@ -13,6 +13,7 @@ Endpoints:
     POST /recognize              — JPEG upload -> recognized faces
     GET  /memory-prompt/{name}   — RAG memory prompt (cached per cooldown)
     POST /transcribe             — audio upload -> Whisper transcript
+    POST /memory-event           — persist transcript snippet to memory store
 """
 
 from __future__ import annotations
@@ -30,7 +31,7 @@ import cv2
 import numpy as np
 import face_recognition
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -41,11 +42,35 @@ sys.path.insert(0, POC_DIR)
 
 import config  # noqa: E402  (ar_glasses_poc/config.py)
 from modules.face_recognition_module import load_known_faces  # noqa: E402
+from modules.rag_pipeline import append_memory_event  # noqa: E402
 from modules.rag_pipeline import generate_memory_prompt  # noqa: E402
 from modules.voice import rms_energy  # noqa: E402
 
 KNOWN_FACES_DIR = os.path.join(POC_DIR, "data", "known_faces")
 MEMORIES_DIR = os.path.join(POC_DIR, "data", "memories")
+API_CONTRACT_VERSION = "2026-07-17"
+WORKER_API_TOKEN = os.environ.get("BACKUPBRAIN_API_TOKEN", "").strip()
+
+
+def _parse_allowed_origins() -> List[str]:
+    """Read a comma-separated CORS allowlist from env.
+
+    Set BACKUPBRAIN_CORS_ORIGINS to explicit origins, e.g.
+    "http://localhost:3000,https://example.com".
+    """
+    raw = os.environ.get("BACKUPBRAIN_CORS_ORIGINS", "").strip()
+    if not raw:
+        # Secure-by-default for browser callers while keeping local dev viable.
+        return ["http://localhost", "http://127.0.0.1"]
+    return [origin.strip() for origin in raw.split(",") if origin.strip()]
+
+
+def _require_api_token(x_backupbrain_token: Optional[str] = Header(default=None)) -> None:
+    """Enforce worker token auth when BACKUPBRAIN_API_TOKEN is configured."""
+    if not WORKER_API_TOKEN:
+        return
+    if x_backupbrain_token != WORKER_API_TOKEN:
+        raise HTTPException(status_code=401, detail="Invalid or missing worker token")
 
 load_dotenv()
 logging.basicConfig(level=getattr(logging, config.LOG_LEVEL), format=config.LOG_FORMAT)
@@ -54,7 +79,7 @@ logger = logging.getLogger("vision_worker")
 app = FastAPI(title="BackupBrain Vision Worker")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_parse_allowed_origins(),
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -76,6 +101,7 @@ class RecognizeResponse(BaseModel):
     faces: List[FaceResult]
     image_width: int
     image_height: int
+    contract_version: str
 
 
 class PromptResponse(BaseModel):
@@ -84,6 +110,7 @@ class PromptResponse(BaseModel):
     name: str
     prompt: str
     cached: bool
+    contract_version: str
 
 
 class TranscribeResponse(BaseModel):
@@ -91,6 +118,22 @@ class TranscribeResponse(BaseModel):
 
     text: str
     voiced: bool  # False when the chunk failed the VAD energy gate
+    contract_version: str
+
+
+class MemoryEventRequest(BaseModel):
+    """Transcript snippet associated with a recognized person."""
+
+    name: str
+    text: str
+
+
+class MemoryEventResponse(BaseModel):
+    """Result of attempting to persist one memory event."""
+
+    accepted: bool
+    updated: bool
+    contract_version: str
 
 
 # --- Shared pipeline state (loaded once at startup) ------------------------
@@ -105,6 +148,15 @@ class PipelineState:
         self.whisper_error: Optional[str] = None
         self.prompt_cache: Dict[str, Tuple[str, float]] = {}
         self.prompt_lock = threading.Lock()
+        self.metrics: Dict[str, int] = {
+            "recognize_requests": 0,
+            "recognize_faces_found": 0,
+            "transcribe_requests": 0,
+            "transcribe_voiced": 0,
+            "memory_events_received": 0,
+            "memory_events_updated": 0,
+            "memory_events_ignored": 0,
+        }
 
     def load_faces(self) -> None:
         """(Re)load the known-faces database from the Phase 1 data dir."""
@@ -154,6 +206,9 @@ def health() -> JSONResponse:
     return JSONResponse(
         {
             "status": "ok",
+            "contract_version": API_CONTRACT_VERSION,
+            "auth_required": bool(WORKER_API_TOKEN),
+            "metrics": state.metrics,
             "known_people": sorted(set(state.known_names)),
             "whisper_ready": state.whisper_model is not None,
             "whisper_error": state.whisper_error,
@@ -162,8 +217,12 @@ def health() -> JSONResponse:
 
 
 @app.post("/recognize", response_model=RecognizeResponse)
-async def recognize(image: UploadFile = File(...)) -> RecognizeResponse:
+async def recognize(
+    image: UploadFile = File(...),
+    _auth: None = Depends(_require_api_token),
+) -> RecognizeResponse:
     """Detect and identify faces in an uploaded JPEG/PNG frame."""
+    state.metrics["recognize_requests"] += 1
     data = await image.read()
     buffer = np.frombuffer(data, dtype=np.uint8)
     bgr = cv2.imdecode(buffer, cv2.IMREAD_COLOR)
@@ -178,30 +237,51 @@ async def recognize(image: UploadFile = File(...)) -> RecognizeResponse:
         for box, encoding in zip(boxes, encodings):
             name, confidence = _match(encoding)
             faces.append(FaceResult(name=name, box=box, confidence=confidence))
+    state.metrics["recognize_faces_found"] += len(faces)
     return RecognizeResponse(
-        faces=faces, image_width=rgb.shape[1], image_height=rgb.shape[0]
+        faces=faces,
+        image_width=rgb.shape[1],
+        image_height=rgb.shape[0],
+        contract_version=API_CONTRACT_VERSION,
     )
 
 
 @app.get("/memory-prompt/{name}", response_model=PromptResponse)
-def memory_prompt(name: str) -> PromptResponse:
+def memory_prompt(
+    name: str,
+    _auth: None = Depends(_require_api_token),
+) -> PromptResponse:
     """Generate (or serve cached) RAG memory prompt for a known person."""
     name = name.strip().lower()
     now = time.time()
     with state.prompt_lock:
         cached = state.prompt_cache.get(name)
         if cached and now - cached[1] < config.FACE_COOLDOWN_SECONDS:
-            return PromptResponse(name=name, prompt=cached[0], cached=True)
+            return PromptResponse(
+                name=name,
+                prompt=cached[0],
+                cached=True,
+                contract_version=API_CONTRACT_VERSION,
+            )
 
     prompt = generate_memory_prompt(name, memories_dir=MEMORIES_DIR)
     with state.prompt_lock:
         state.prompt_cache[name] = (prompt, now)
-    return PromptResponse(name=name, prompt=prompt, cached=False)
+    return PromptResponse(
+        name=name,
+        prompt=prompt,
+        cached=False,
+        contract_version=API_CONTRACT_VERSION,
+    )
 
 
 @app.post("/transcribe", response_model=TranscribeResponse)
-async def transcribe(audio: UploadFile = File(...)) -> TranscribeResponse:
+async def transcribe(
+    audio: UploadFile = File(...),
+    _auth: None = Depends(_require_api_token),
+) -> TranscribeResponse:
     """Transcribe an uploaded audio chunk (m4a/wav) with local Whisper."""
+    state.metrics["transcribe_requests"] += 1
     if state.whisper_model is None:
         detail = state.whisper_error or "Whisper model still loading — retry shortly"
         raise HTTPException(status_code=503, detail=detail)
@@ -220,11 +300,46 @@ async def transcribe(audio: UploadFile = File(...)) -> TranscribeResponse:
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Could not decode audio: {exc}")
         if rms_energy(waveform) < config.VAD_RMS_THRESHOLD:
-            return TranscribeResponse(text="", voiced=False)
+            return TranscribeResponse(
+                text="",
+                voiced=False,
+                contract_version=API_CONTRACT_VERSION,
+            )
         result = state.whisper_model.transcribe(waveform, fp16=False, language="en")
-        return TranscribeResponse(text=str(result.get("text", "")).strip(), voiced=True)
+        state.metrics["transcribe_voiced"] += 1
+        return TranscribeResponse(
+            text=str(result.get("text", "")).strip(),
+            voiced=True,
+            contract_version=API_CONTRACT_VERSION,
+        )
     finally:
         os.unlink(tmp.name)
+
+
+@app.post("/memory-event", response_model=MemoryEventResponse)
+def memory_event(
+    payload: MemoryEventRequest,
+    _auth: None = Depends(_require_api_token),
+) -> MemoryEventResponse:
+    """Persist one transcript event to the per-person memory JSON file."""
+    state.metrics["memory_events_received"] += 1
+    name = payload.name.strip().lower()
+    text = payload.text.strip()
+    if not name or not text:
+        raise HTTPException(status_code=400, detail="Both 'name' and 'text' are required")
+
+    updated = append_memory_event(name=name, transcript_text=text, memories_dir=MEMORIES_DIR)
+    if updated:
+        state.metrics["memory_events_updated"] += 1
+        with state.prompt_lock:
+            state.prompt_cache.pop(name, None)
+    else:
+        state.metrics["memory_events_ignored"] += 1
+    return MemoryEventResponse(
+        accepted=True,
+        updated=updated,
+        contract_version=API_CONTRACT_VERSION,
+    )
 
 
 def _match(encoding: np.ndarray) -> Tuple[str, float]:

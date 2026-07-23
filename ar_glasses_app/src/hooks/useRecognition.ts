@@ -33,6 +33,7 @@ export function useRecognition(
   const [workerError, setWorkerError] = useState<string | null>(null);
   const busyRef = useRef(false);
   const lastSeenRef = useRef<Map<string, number>>(new Map());
+  const stableHitsRef = useRef<Map<string, number>>(new Map());
 
   useEffect(() => {
     if (!enabled) {
@@ -62,16 +63,37 @@ export function useRecognition(
         setImageSize({ width: result.image_width, height: result.image_height });
         setWorkerError(null);
 
-        // Cooldown-gated prompt fetch, mirroring Phase 1's new_detection.
-        const now = Date.now() / 1000;
-        for (const face of result.faces) {
-          if (face.name === "Unknown") {
-            continue;
+        // Stability + cooldown gated prompt fetch: only fetch for a stable,
+        // highest-confidence known face to reduce flicker and churn.
+        const knownNamesInFrame = new Set(
+          result.faces.filter((face) => face.name !== "Unknown").map((face) => face.name)
+        );
+        for (const tracked of Array.from(stableHitsRef.current.keys())) {
+          if (!knownNamesInFrame.has(tracked)) {
+            stableHitsRef.current.delete(tracked);
           }
-          const last = lastSeenRef.current.get(face.name) ?? 0;
+        }
+        for (const knownName of knownNamesInFrame) {
+          const hits = stableHitsRef.current.get(knownName) ?? 0;
+          stableHitsRef.current.set(knownName, hits + 1);
+        }
+
+        const stableCandidates = result.faces
+          .filter((face) => face.name !== "Unknown")
+          .filter(
+            (face) =>
+              (stableHitsRef.current.get(face.name) ?? 0) >=
+              CONFIG.RECOGNITION_STABILITY_MIN_HITS
+          )
+          .sort((a, b) => b.confidence - a.confidence);
+
+        const now = Date.now() / 1000;
+        const candidate = stableCandidates[0];
+        if (candidate) {
+          const last = lastSeenRef.current.get(candidate.name) ?? 0;
           if (now - last >= CONFIG.FACE_COOLDOWN_SECONDS) {
-            lastSeenRef.current.set(face.name, now);
-            const promptResult = await getMemoryPrompt(face.name);
+            lastSeenRef.current.set(candidate.name, now);
+            const promptResult = await getMemoryPrompt(candidate.name);
             if (!cancelled) {
               setPrompt(promptResult.prompt);
               setPromptName(promptResult.name);

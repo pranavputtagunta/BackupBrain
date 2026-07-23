@@ -1,0 +1,712 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BackupBrain Interactive Flow Chart</title>
+  <style>
+    :root {
+      --bg: #0b1118;
+      --panel: #111a24;
+      --panel-2: #0f1720;
+      --text: #e8f1fa;
+      --muted: #9db0c6;
+      --line: #264057;
+      --phase1: #2d6cdf;
+      --phase2: #14a76c;
+      --phase3: #cf6a2d;
+      --done: #16a34a;
+      --next: #d97706;
+      --focus: #22d3ee;
+      --shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      font-family: "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif;
+      color: var(--text);
+      background: radial-gradient(circle at 15% 10%, #172433 0%, var(--bg) 55%);
+      min-height: 100vh;
+    }
+
+    .app {
+      max-width: 1400px;
+      margin: 0 auto;
+      padding: 20px;
+      display: grid;
+      grid-template-columns: 1.2fr 0.8fr;
+      gap: 16px;
+    }
+
+    .card {
+      background: linear-gradient(180deg, var(--panel), var(--panel-2));
+      border: 1px solid #1c2a39;
+      border-radius: 14px;
+      box-shadow: var(--shadow);
+    }
+
+    .flow-card {
+      padding: 14px;
+    }
+
+    .side-card {
+      padding: 16px;
+    }
+
+    .title {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 12px;
+    }
+
+    h1 {
+      font-size: 20px;
+      margin: 0;
+      letter-spacing: 0.2px;
+    }
+
+    .sub {
+      color: var(--muted);
+      font-size: 13px;
+      margin-top: 4px;
+    }
+
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+
+    button {
+      background: #172536;
+      color: var(--text);
+      border: 1px solid #24415d;
+      border-radius: 999px;
+      padding: 8px 12px;
+      font-size: 12px;
+      cursor: pointer;
+      transition: all 0.18s ease;
+    }
+
+    button:hover {
+      transform: translateY(-1px);
+      border-color: #3f6488;
+    }
+
+    button.active {
+      background: #21405f;
+      border-color: #4d88ba;
+    }
+
+    .legend {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+      color: var(--muted);
+      font-size: 12px;
+    }
+
+    .dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      display: inline-block;
+      margin-right: 6px;
+      vertical-align: baseline;
+    }
+
+    .flow {
+      position: relative;
+      min-height: 630px;
+      border: 1px solid #203142;
+      border-radius: 12px;
+      background:
+        linear-gradient(90deg, rgba(255,255,255,0.02) 1px, transparent 1px) 0 0 / 36px 36px,
+        linear-gradient(rgba(255,255,255,0.02) 1px, transparent 1px) 0 0 / 36px 36px,
+        #0d1620;
+      overflow: hidden;
+    }
+
+    .phase-label {
+      position: absolute;
+      left: 12px;
+      font-size: 12px;
+      color: #9ec4df;
+      text-transform: uppercase;
+      letter-spacing: 0.7px;
+      font-weight: 700;
+    }
+
+    .node {
+      position: absolute;
+      width: 180px;
+      min-height: 72px;
+      border-radius: 12px;
+      border: 1px solid #274158;
+      background: #142232;
+      padding: 10px;
+      cursor: pointer;
+      transition: transform 0.16s ease, box-shadow 0.16s ease, border-color 0.16s ease;
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.25);
+    }
+
+    .node:hover {
+      transform: translateY(-2px);
+      border-color: #3c688d;
+    }
+
+    .node.selected {
+      border-color: var(--focus);
+      box-shadow: 0 0 0 2px rgba(34, 211, 238, 0.25), 0 8px 22px rgba(0, 0, 0, 0.35);
+    }
+
+    .node .name {
+      font-size: 13px;
+      font-weight: 700;
+      line-height: 1.2;
+      margin-bottom: 6px;
+    }
+
+    .node .meta {
+      font-size: 11px;
+      color: var(--muted);
+      line-height: 1.25;
+    }
+
+    .phase1 { border-left: 4px solid var(--phase1); }
+    .phase2 { border-left: 4px solid var(--phase2); }
+    .phase3 { border-left: 4px solid var(--phase3); }
+
+    .status {
+      display: inline-block;
+      margin-top: 6px;
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.3px;
+      padding: 2px 6px;
+      border-radius: 999px;
+      border: 1px solid transparent;
+    }
+
+    .status.done {
+      color: #d7ffe8;
+      background: rgba(22, 163, 74, 0.22);
+      border-color: rgba(22, 163, 74, 0.5);
+    }
+
+    .status.next {
+      color: #ffe9cb;
+      background: rgba(217, 119, 6, 0.22);
+      border-color: rgba(217, 119, 6, 0.55);
+    }
+
+    .edge {
+      position: absolute;
+      height: 2px;
+      background: linear-gradient(90deg, #3f617f, #5f88ab);
+      transform-origin: left center;
+      opacity: 0.9;
+    }
+
+    .edge.dim {
+      opacity: 0.2;
+    }
+
+    .side-card h2 {
+      margin: 0 0 8px;
+      font-size: 17px;
+    }
+
+    .pill {
+      display: inline-block;
+      font-size: 11px;
+      padding: 3px 8px;
+      border-radius: 999px;
+      background: #1c2e40;
+      color: #c6def4;
+      border: 1px solid #305375;
+      margin-right: 6px;
+      margin-bottom: 6px;
+    }
+
+    .section {
+      margin-top: 14px;
+      padding-top: 12px;
+      border-top: 1px solid #1f3040;
+    }
+
+    .list {
+      margin: 8px 0 0;
+      padding-left: 18px;
+      color: #d5e6f4;
+      line-height: 1.5;
+      font-size: 13px;
+    }
+
+    .list li {
+      margin-bottom: 5px;
+    }
+
+    .hint {
+      margin-top: 12px;
+      color: var(--muted);
+      font-size: 12px;
+      line-height: 1.35;
+    }
+
+    @media (max-width: 1100px) {
+      .app {
+        grid-template-columns: 1fr;
+      }
+      .flow {
+        min-height: 700px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <section class="card flow-card">
+      <div class="title">
+        <div>
+          <h1>BackupBrain Interactive Architecture Map</h1>
+          <div class="sub">Click a block to inspect purpose, file ownership, and next tasks.</div>
+        </div>
+      </div>
+
+      <div class="controls">
+        <button id="view-all" class="active">All</button>
+        <button id="view-phase1">Phase 1 Focus</button>
+        <button id="view-phase2">Phase 2 Focus</button>
+        <button id="view-phase3">Phase 3 Focus</button>
+        <button id="view-next">Show Next Steps Only</button>
+      </div>
+
+      <div class="legend">
+        <span><i class="dot" style="background: var(--phase1)"></i>Phase 1 Desktop PoC</span>
+        <span><i class="dot" style="background: var(--phase2)"></i>Phase 2 Mobile App</span>
+        <span><i class="dot" style="background: var(--phase3)"></i>Phase 3 Hardware</span>
+        <span><i class="dot" style="background: var(--done)"></i>Completed</span>
+        <span><i class="dot" style="background: var(--next)"></i>Next</span>
+      </div>
+
+      <div id="flow" class="flow">
+        <div class="phase-label" style="top: 12px;">Phase 1</div>
+        <div class="phase-label" style="top: 230px;">Phase 2</div>
+        <div class="phase-label" style="top: 440px;">Phase 3</div>
+      </div>
+    </section>
+
+    <aside class="card side-card">
+      <h2 id="detail-title">Select Any Block</h2>
+      <div id="detail-pills"></div>
+
+      <div class="section">
+        <strong>What it does</strong>
+        <ul id="detail-does" class="list"></ul>
+      </div>
+
+      <div class="section">
+        <strong>Main files</strong>
+        <ul id="detail-files" class="list"></ul>
+      </div>
+
+      <div class="section">
+        <strong>Next tasks</strong>
+        <ul id="detail-next" class="list"></ul>
+      </div>
+
+      <div class="hint">
+        Tip: use Phase buttons to filter. Use Show Next Steps Only to quickly see open work.
+      </div>
+    </aside>
+  </div>
+
+  <script>
+    const nodes = [
+      {
+        id: "p1-capture",
+        name: "Webcam + Mic Capture",
+        meta: "OpenCV frames, audio chunks, queueing",
+        phase: "phase1",
+        status: "done",
+        x: 40, y: 50,
+        does: [
+          "Captures webcam frames and microphone chunks.",
+          "Converts frame color space and pushes data into pipeline queues.",
+          "Provides the swappable capture boundary for future sources."
+        ],
+        files: [
+          "ar_glasses_poc/modules/capture.py",
+          "ar_glasses_poc/modules/voice.py",
+          "ar_glasses_poc/config.py"
+        ],
+        next: [
+          "Use configured FPS throttle in capture loop.",
+          "Add capture-side metrics for dropped frames and queue pressure."
+        ]
+      },
+      {
+        id: "p1-recog",
+        name: "Face Recognition",
+        meta: "Known-face DB, matching, cooldown trigger",
+        phase: "phase1",
+        status: "done",
+        x: 280, y: 50,
+        does: [
+          "Loads known face encodings from local data folders.",
+          "Performs periodic detection and identity matching.",
+          "Triggers RAG only on cooldown-safe known detections."
+        ],
+        files: [
+          "ar_glasses_poc/modules/face_recognition_module.py",
+          "ar_glasses_poc/setup_faces.py"
+        ],
+        next: [
+          "Add temporal smoothing to reduce flicker.",
+          "Add multi-frame confidence hysteresis before prompt switch."
+        ]
+      },
+      {
+        id: "p1-rag",
+        name: "RAG + Prompt Generation",
+        meta: "Memory retrieval, OpenAI or Ollama fallback",
+        phase: "phase1",
+        status: "done",
+        x: 520, y: 50,
+        does: [
+          "Builds memory context from JSON files per known person.",
+          "Generates short assistive prompts with LLM fallback chain.",
+          "Caches prompts by cooldown interval."
+        ],
+        files: [
+          "ar_glasses_poc/modules/rag_pipeline.py",
+          "ar_glasses_poc/data/memories/john.json",
+          "ar_glasses_poc/data/memories/sarah.json"
+        ],
+        next: [
+          "Add transcript writeback into memory store.",
+          "Add stronger prompt safety formatting constraints."
+        ]
+      },
+      {
+        id: "p1-display",
+        name: "AR Simulation Window",
+        meta: "240x320 white-on-black display truth",
+        phase: "phase1",
+        status: "done",
+        x: 760, y: 50,
+        does: [
+          "Renders camera annotations and fixed-size AR text canvas.",
+          "Represents the reference output for hardware display.",
+          "Combines prompt, name, and transcript into single HUD payload."
+        ],
+        files: [
+          "ar_glasses_poc/modules/display.py",
+          "ar_glasses_poc/main.py"
+        ],
+        next: [
+          "Snapshot regression tests for text wrapping and clipping.",
+          "Add accessibility profile presets for contrast and text scale."
+        ]
+      },
+      {
+        id: "p2-app",
+        name: "React Native iPhone App",
+        meta: "Camera UI, overlays, hooks, worker calls",
+        phase: "phase2",
+        status: "done",
+        x: 180, y: 270,
+        does: [
+          "Captures snapshots and sends them to worker endpoints.",
+          "Displays face boxes and AR panel on phone.",
+          "Runs reconnecting display bridge to glasses endpoint."
+        ],
+        files: [
+          "ar_glasses_app/App.tsx",
+          "ar_glasses_app/src/hooks/useRecognition.ts",
+          "ar_glasses_app/src/hooks/useTranscription.ts",
+          "ar_glasses_app/src/hooks/useDisplayBridge.ts"
+        ],
+        next: [
+          "Move host URLs to environment-driven config profiles.",
+          "Add robust offline and partial-service UX states."
+        ]
+      },
+      {
+        id: "p2-worker",
+        name: "Vision Worker API",
+        meta: "FastAPI backend reusing Phase 1 modules",
+        phase: "phase2",
+        status: "done",
+        x: 460, y: 270,
+        does: [
+          "Serves health, recognition, memory prompt, and transcription endpoints.",
+          "Loads known faces and Whisper model at startup.",
+          "Reuses the desktop PoC core modules for consistency."
+        ],
+        files: [
+          "main.py",
+          "ar_glasses_poc/modules/face_recognition_module.py",
+          "ar_glasses_poc/modules/rag_pipeline.py",
+          "ar_glasses_poc/modules/voice.py"
+        ],
+        next: [
+          "Add authentication and endpoint rate limiting.",
+          "Tighten CORS from wildcard to configured allowlist.",
+          "Add response schema versioning."
+        ]
+      },
+      {
+        id: "p3-bridge",
+        name: "WebSocket Bridge",
+        meta: "Phone sends AR payload to glasses",
+        phase: "phase3",
+        status: "done",
+        x: 320, y: 480,
+        does: [
+          "Streams prompt, name, transcript as JSON over WebSocket.",
+          "Reconnects when connection drops.",
+          "Supports both emulator and real device endpoint."
+        ],
+        files: [
+          "ar_glasses_app/src/hooks/useDisplayBridge.ts",
+          "ar_glasses_firmware/emulator.py"
+        ],
+        next: [
+          "Add payload acknowledgements and optional retry tracking.",
+          "Expose bridge latency and disconnect diagnostics in app UI."
+        ]
+      },
+      {
+        id: "p3-fw",
+        name: "ESP32 Firmware Renderer",
+        meta: "Receives payload and draws TFT text",
+        phase: "phase3",
+        status: "done",
+        x: 600, y: 480,
+        does: [
+          "Hosts WebSocket server on device network mode.",
+          "Parses JSON payload into display state.",
+          "Renders high-contrast text to SPI TFT and clears stale data."
+        ],
+        files: [
+          "ar_glasses_firmware/src/main.cpp",
+          "ar_glasses_firmware/include/config.h"
+        ],
+        next: [
+          "Add protocol validation for malformed or oversized payloads.",
+          "Add connection-state marker on display for debugging."
+        ]
+      },
+      {
+        id: "next-mem",
+        name: "Next: Memory Writeback",
+        meta: "Persist transcript events into memory store",
+        phase: "phase2",
+        status: "next",
+        x: 40, y: 270,
+        does: [
+          "Turn transcript stream into durable memory events.",
+          "Promote recent conversation highlights into retrieval context.",
+          "Improve future prompt relevance from fresh conversation data."
+        ],
+        files: [
+          "main.py",
+          "ar_glasses_poc/modules/rag_pipeline.py",
+          "ar_glasses_app/src/hooks/useTranscription.ts"
+        ],
+        next: [
+          "Define schema for memory events.",
+          "Implement append and summarize pipeline.",
+          "Gate writes by speaker confidence and privacy rules."
+        ]
+      },
+      {
+        id: "next-test",
+        name: "Next: Test + Release",
+        meta: "Smoke tests, checklist, end-to-end checks",
+        phase: "phase3",
+        status: "next",
+        x: 840, y: 480,
+        does: [
+          "Validate API contracts and payload compatibility.",
+          "Add golden fixtures for recognition and display rendering.",
+          "Catch regressions before demo or pilot runs."
+        ],
+        files: [
+          "main.py",
+          "ar_glasses_app/src/api/visionWorker.ts",
+          "ar_glasses_firmware/emulator.py"
+        ],
+        next: [
+          "Keep unittest smoke tests passing.",
+          "Use the release checklist before each demo.",
+          "Add benchmark logs for latency and errors."
+        ]
+      }
+    ];
+
+    const edges = [
+      ["p1-capture", "p1-recog"],
+      ["p1-recog", "p1-rag"],
+      ["p1-rag", "p1-display"],
+      ["p1-capture", "p1-display"],
+      ["p2-app", "p2-worker"],
+      ["p2-worker", "p2-app"],
+      ["p2-app", "p3-bridge"],
+      ["p3-bridge", "p3-fw"],
+      ["p2-worker", "next-mem"],
+      ["p3-fw", "next-test"]
+    ];
+
+    const flow = document.getElementById("flow");
+    const detailTitle = document.getElementById("detail-title");
+    const detailPills = document.getElementById("detail-pills");
+    const detailDoes = document.getElementById("detail-does");
+    const detailFiles = document.getElementById("detail-files");
+    const detailNext = document.getElementById("detail-next");
+
+    const nodeEls = new Map();
+    const edgeEls = [];
+
+    function createNodes() {
+      for (const n of nodes) {
+        const el = document.createElement("div");
+        el.className = `node ${n.phase}`;
+        el.style.left = `${n.x}px`;
+        el.style.top = `${n.y}px`;
+        el.dataset.id = n.id;
+        el.dataset.phase = n.phase;
+        el.dataset.status = n.status;
+        el.innerHTML = `
+          <div class="name">${n.name}</div>
+          <div class="meta">${n.meta}</div>
+          <span class="status ${n.status}">${n.status === "done" ? "COMPLETED" : "NEXT"}</span>
+        `;
+        el.addEventListener("click", () => selectNode(n.id));
+        flow.appendChild(el);
+        nodeEls.set(n.id, el);
+      }
+    }
+
+    function centerOf(id) {
+      const el = nodeEls.get(id);
+      return {
+        x: el.offsetLeft + el.offsetWidth / 2,
+        y: el.offsetTop + el.offsetHeight / 2
+      };
+    }
+
+    function createEdges() {
+      for (const [from, to] of edges) {
+        const start = centerOf(from);
+        const end = centerOf(to);
+        const dx = end.x - start.x;
+        const dy = end.y - start.y;
+        const len = Math.sqrt(dx * dx + dy * dy);
+        const angle = Math.atan2(dy, dx) * (180 / Math.PI);
+
+        const el = document.createElement("div");
+        el.className = "edge";
+        el.style.width = `${Math.max(40, len - 94)}px`;
+        el.style.left = `${start.x + 47}px`;
+        el.style.top = `${start.y}px`;
+        el.style.transform = `rotate(${angle}deg)`;
+        el.dataset.from = from;
+        el.dataset.to = to;
+        flow.appendChild(el);
+        edgeEls.push(el);
+      }
+    }
+
+    function renderList(target, items) {
+      target.innerHTML = "";
+      for (const item of items) {
+        const li = document.createElement("li");
+        li.textContent = item;
+        target.appendChild(li);
+      }
+    }
+
+    function selectNode(id) {
+      const node = nodes.find((n) => n.id === id);
+      if (!node) return;
+
+      for (const [, el] of nodeEls) {
+        el.classList.remove("selected");
+      }
+      nodeEls.get(id).classList.add("selected");
+
+      detailTitle.textContent = node.name;
+      detailPills.innerHTML = `
+        <span class="pill">${node.phase.toUpperCase()}</span>
+        <span class="pill">${node.status === "done" ? "Completed" : "Next Task"}</span>
+      `;
+      renderList(detailDoes, node.does);
+      renderList(detailFiles, node.files);
+      renderList(detailNext, node.next);
+
+      for (const e of edgeEls) {
+        const touches = e.dataset.from === id || e.dataset.to === id;
+        e.classList.toggle("dim", !touches);
+      }
+    }
+
+    function applyFilter(predicate) {
+      for (const n of nodes) {
+        const visible = predicate(n);
+        nodeEls.get(n.id).style.display = visible ? "block" : "none";
+      }
+      for (const e of edgeEls) {
+        const fromVisible = nodeEls.get(e.dataset.from).style.display !== "none";
+        const toVisible = nodeEls.get(e.dataset.to).style.display !== "none";
+        e.style.display = fromVisible && toVisible ? "block" : "none";
+      }
+    }
+
+    function setActiveButton(id) {
+      for (const b of document.querySelectorAll(".controls button")) {
+        b.classList.toggle("active", b.id === id);
+      }
+    }
+
+    createNodes();
+    createEdges();
+    selectNode("p1-recog");
+
+    document.getElementById("view-all").addEventListener("click", () => {
+      setActiveButton("view-all");
+      applyFilter(() => true);
+    });
+
+    document.getElementById("view-phase1").addEventListener("click", () => {
+      setActiveButton("view-phase1");
+      applyFilter((n) => n.phase === "phase1");
+    });
+
+    document.getElementById("view-phase2").addEventListener("click", () => {
+      setActiveButton("view-phase2");
+      applyFilter((n) => n.phase === "phase2");
+    });
+
+    document.getElementById("view-phase3").addEventListener("click", () => {
+      setActiveButton("view-phase3");
+      applyFilter((n) => n.phase === "phase3");
+    });
+
+    document.getElementById("view-next").addEventListener("click", () => {
+      setActiveButton("view-next");
+      applyFilter((n) => n.status === "next");
+    });
+  </script>
+</body>
+</html>

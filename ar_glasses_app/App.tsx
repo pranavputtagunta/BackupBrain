@@ -21,7 +21,7 @@ import {
 import { CameraView, useCameraPermissions } from "expo-camera";
 import { requestRecordingPermissionsAsync } from "expo-audio";
 
-import { getHealth } from "./src/api/visionWorker";
+import { getHealth, writeMemoryEvent } from "./src/api/visionWorker";
 import { ARDisplay } from "./src/components/ARDisplay";
 import { FaceOverlay } from "./src/components/FaceOverlay";
 import { CONFIG } from "./src/config";
@@ -36,11 +36,13 @@ export default function App() {
   const [cameraReady, setCameraReady] = useState(false);
   const [previewSize, setPreviewSize] = useState({ width: 0, height: 0 });
   const [workerStatus, setWorkerStatus] = useState<string>("connecting…");
+  const [workerContractMismatch, setWorkerContractMismatch] = useState(false);
+  const lastMemoryEventKeyRef = useRef("");
 
   const recognition = useRecognition(cameraRef, cameraReady);
   const transcript = useTranscription(micGranted);
   // Phase 3: mirror the AR display payload to the physical glasses.
-  const glassesStatus = useDisplayBridge({
+  const glassesBridge = useDisplayBridge({
     prompt: recognition.prompt,
     name: recognition.promptName,
     transcript,
@@ -51,6 +53,22 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    const person = recognition.promptName.trim().toLowerCase();
+    const text = transcript.trim();
+    if (!person || !text) {
+      return;
+    }
+    const key = `${person}|${text}`;
+    if (lastMemoryEventKeyRef.current === key) {
+      return;
+    }
+    lastMemoryEventKeyRef.current = key;
+    writeMemoryEvent(person, text).catch(() => {
+      // Non-blocking: UI should keep running even if writeback fails.
+    });
+  }, [recognition.promptName, transcript]);
+
+  useEffect(() => {
     let cancelled = false;
     const check = async () => {
       try {
@@ -58,6 +76,7 @@ export default function App() {
         if (!cancelled) {
           const people = health.known_people.join(", ") || "none enrolled";
           const voice = health.whisper_ready ? "voice ready" : "voice loading";
+          setWorkerContractMismatch(health.contract_version !== CONFIG.WORKER_CONTRACT_VERSION);
           setWorkerStatus(`worker ok — knows: ${people} — ${voice}`);
         }
       } catch {
@@ -115,10 +134,12 @@ export default function App() {
           prompt={recognition.prompt}
           name={recognition.promptName}
           transcript={transcript}
+          bridgeLabel={glassesBridge.status === "disabled" ? "" : glassesBridge.status}
         />
         <Text style={styles.statusText} numberOfLines={2}>
           {recognition.workerError ?? workerStatus}
-          {glassesStatus === "disabled" ? "" : ` — glasses: ${glassesStatus}`}
+          {workerContractMismatch ? " — contract mismatch" : ""}
+          {glassesBridge.status === "disabled" ? "" : ` — glasses: ${glassesBridge.summary}`}
         </Text>
       </View>
     </SafeAreaView>

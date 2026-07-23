@@ -6,6 +6,7 @@
 import { CONFIG } from "../config";
 import type {
   HealthResponse,
+  MemoryEventResponse,
   PromptResponse,
   RecognizeResponse,
   TranscribeResponse,
@@ -16,7 +17,11 @@ async function fetchWithTimeout(url: string, init?: RequestInit): Promise<Respon
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), CONFIG.REQUEST_TIMEOUT_MS);
   try {
-    const response = await fetch(url, { ...init, signal: controller.signal });
+    const headers = new Headers(init?.headers ?? undefined);
+    if (CONFIG.WORKER_API_TOKEN.trim()) {
+      headers.set("x-backupbrain-token", CONFIG.WORKER_API_TOKEN.trim());
+    }
+    const response = await fetch(url, { ...init, headers, signal: controller.signal });
     if (!response.ok) {
       const detail = await response.text().catch(() => "");
       throw new Error(`Worker returned ${response.status}: ${detail}`);
@@ -68,6 +73,16 @@ export async function transcribe(audioUri: string): Promise<TranscribeResponse> 
   const response = await fetchWithTimeout(`${CONFIG.WORKER_URL}/transcribe`, {
     method: "POST",
     body: form,
+  });
+  return response.json();
+}
+
+/** Persist one transcript snippet to a recognized person's memory file. */
+export async function writeMemoryEvent(name: string, text: string): Promise<MemoryEventResponse> {
+  const response = await fetchWithTimeout(`${CONFIG.WORKER_URL}/memory-event`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name, text }),
   });
   return response.json();
 }

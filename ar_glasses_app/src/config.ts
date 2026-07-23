@@ -10,6 +10,15 @@ export const CONFIG = {
    */
   WORKER_URL: "http://192.168.1.100:8000",
 
+  /**
+   * Optional worker auth token.
+   * When BACKUPBRAIN_API_TOKEN is set on the worker, set this same value here.
+   */
+  WORKER_API_TOKEN: "",
+
+  /** API contract version expected from the worker. */
+  WORKER_CONTRACT_VERSION: "2026-07-17",
+
   /** How often to snapshot the camera and ask the worker for faces. */
   RECOGNIZE_INTERVAL_MS: 1500,
 
@@ -18,6 +27,9 @@ export const CONFIG = {
 
   /** Re-trigger a memory prompt for the same person only after this long. */
   FACE_COOLDOWN_SECONDS: 10,
+
+  /** Require this many consecutive recognition ticks before prompt fetch. */
+  RECOGNITION_STABILITY_MIN_HITS: 2,
 
   /** Length of each recorded audio chunk sent for transcription. */
   AUDIO_CHUNK_SECONDS: 5,
@@ -39,6 +51,12 @@ export const CONFIG = {
 
   /** How long to wait before retrying a dropped glasses connection. */
   GLASSES_RECONNECT_MS: 3000,
+
+  /** Upper bound for exponential reconnect backoff. */
+  GLASSES_RECONNECT_MAX_MS: 15000,
+
+  /** Require a hello ack from firmware/emulator within this long. */
+  GLASSES_HELLO_TIMEOUT_MS: 2500,
 
   /**
    * Simulated 1.8" SPI display — must stay at the hardware's native

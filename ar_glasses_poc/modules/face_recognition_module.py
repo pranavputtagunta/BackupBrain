@@ -14,7 +14,7 @@ import os
 import queue
 import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import face_recognition
 import numpy as np
@@ -102,6 +102,7 @@ class FaceRecognitionThread(threading.Thread):
                 self._known_names.append(name)
                 self._known_encodings.append(encoding)
         self._last_seen: Dict[str, float] = {}  # name -> last RAG-trigger timestamp
+        self._name_streaks: Dict[str, int] = {}  # name -> consecutive processed-frame hits
         self._frame_count = 0
         self._last_faces: List[Dict[str, Any]] = []
 
@@ -135,29 +136,54 @@ class FaceRecognitionThread(threading.Thread):
         """Detect and identify all faces in one RGB frame."""
         boxes = face_recognition.face_locations(rgb_frame, model=config.FACE_DETECTION_MODEL)
         if not boxes:
+            self._update_name_streaks(set())
             return []
         encodings = face_recognition.face_encodings(rgb_frame, boxes)
 
+        raw_faces: List[Tuple[BoundingBox, str, float]] = []
+        known_names_in_frame: Set[str] = set()
+        for box, encoding in zip(boxes, encodings):
+            raw_name, raw_confidence = self._match(encoding)
+            raw_faces.append((box, raw_name, raw_confidence))
+            if raw_name != "Unknown":
+                known_names_in_frame.add(raw_name)
+
+        self._update_name_streaks(known_names_in_frame)
+
         faces: List[Dict[str, Any]] = []
         now = time.time()
-        for box, encoding in zip(boxes, encodings):
-            name, confidence = self._match(encoding)
+        for box, name, confidence in raw_faces:
+            stable_name = name
+            stable_confidence = confidence
             new_detection = False
             if name != "Unknown":
-                last = self._last_seen.get(name, 0.0)
-                if now - last >= config.FACE_COOLDOWN_SECONDS:
-                    new_detection = True
-                    self._last_seen[name] = now
-                    self._trigger_rag(name)
+                streak = self._name_streaks.get(name, 0)
+                if streak < config.FACE_STABILITY_MIN_STREAK:
+                    stable_name = "Unknown"
+                    stable_confidence = 0.0
+                else:
+                    last = self._last_seen.get(name, 0.0)
+                    if now - last >= config.FACE_COOLDOWN_SECONDS:
+                        new_detection = True
+                        self._last_seen[name] = now
+                        self._trigger_rag(name)
             faces.append(
                 {
-                    "name": name,
+                    "name": stable_name,
                     "box": box,
-                    "confidence": confidence,
+                    "confidence": stable_confidence,
                     "new_detection": new_detection,
                 }
             )
         return faces
+
+    def _update_name_streaks(self, known_names_in_frame: Set[str]) -> None:
+        """Maintain per-name consecutive-hit counters for temporal smoothing."""
+        for name in known_names_in_frame:
+            self._name_streaks[name] = self._name_streaks.get(name, 0) + 1
+        for tracked in list(self._name_streaks.keys()):
+            if tracked not in known_names_in_frame:
+                self._name_streaks.pop(tracked, None)
 
     def _match(self, encoding: np.ndarray) -> Tuple[str, float]:
         """Match one encoding against the known database.
