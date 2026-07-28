@@ -14,7 +14,7 @@ import { transcribe } from "../api/visionWorker";
 import { CONFIG } from "../config";
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-
+//in this func, we are using the whisper audio model to transcribe audio (will feed this into Ollama and the OpenCV listening pipeline)
 export function useTranscription(enabled: boolean): string {
   const recorder = useAudioRecorder(RecordingPresets.LOW_QUALITY);
   const [transcript, setTranscript] = useState("");
