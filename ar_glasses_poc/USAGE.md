@@ -135,6 +135,14 @@ Console output is timestamped and tells you what's happening under the hood
 **Controls:** press `q` in either window, or `Ctrl+C` in the terminal, to
 shut down. All threads join cleanly within a few seconds.
 
+**Calibration prompts:** the first few times a known person is re-detected,
+the Main Feed window overlays *"Is this &lt;name&gt;? [y]es / [n]o"*. Press
+`y` to confirm — that frame is cropped, saved into
+`data/known_faces/<name>/`, and immediately folded into recognition, which
+improves matching without re-running `setup_faces.py`. Press `n` to decline,
+or ignore it and it auto-dismisses after a few seconds. This stops once a
+person has `FACE_CALIBRATION_TARGET_PHOTOS` enrolled photos.
+
 ### What to expect the first time
 
 - The **first run** downloads Whisper's model weights (`base` by default,
@@ -156,6 +164,8 @@ in the modules. The values most worth adjusting while testing:
 | `INFERENCE_EVERY_N_FRAMES` | `5` | Lower = more responsive recognition, higher CPU use. Raise this on a slower laptop. |
 | `FACE_COOLDOWN_SECONDS` | `10` | How long before a re-appearing face re-triggers a memory prompt. |
 | `FACE_MATCH_TOLERANCE` | `0.6` | Lower = stricter matching (fewer false positives, more false "Unknown"s). |
+| `FACE_CALIBRATION_TARGET_PHOTOS` | `4` | Stop showing calibration prompts once a person has this many enrolled photos. |
+| `FACE_CALIBRATION_PROMPT_TIMEOUT_SECONDS` | `8` | How long a calibration prompt waits for `y`/`n` before auto-declining. |
 | `WHISPER_MODEL` | `"base"` | `tiny` is faster/less accurate; `small`/`medium` are slower/more accurate. |
 | `VAD_RMS_THRESHOLD` | `0.01` | Raise if silence is being transcribed as hallucinated text; lower if quiet speech is being skipped. |
 | `AR_DISPLAY_WIDTH` / `HEIGHT` | `240` / `320` | Must match your target physical display — don't scale this window up for readability, it needs to stay 1:1. |

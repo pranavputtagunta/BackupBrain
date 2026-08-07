@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 import queue
 import threading
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 import cv2
@@ -63,6 +64,17 @@ def render_main_feed(rgb_frame: np.ndarray, faces: List[Dict[str, Any]]) -> np.n
         cv2.rectangle(bgr, (left, bottom), (right, bottom + 22), color, cv2.FILLED)
         cv2.putText(bgr, label, (left + 4, bottom + 16), _FONT, 0.5, _BLACK, 1)
     return bgr
+
+
+def render_calibration_prompt(bgr_frame: np.ndarray, name: str) -> np.ndarray:
+    """Overlay a confirm/deny prompt used to calibrate a recognized face."""
+    text = f"Is this {name}? [y]es / [n]o"
+    scale, thickness = 0.6, 2
+    (width, height), _ = cv2.getTextSize(text, _FONT, scale, thickness)
+    x, y = 10, 30
+    cv2.rectangle(bgr_frame, (x - 6, y - height - 10), (x + width + 6, y + 10), _BLACK, cv2.FILLED)
+    cv2.putText(bgr_frame, text, (x, y), _FONT, scale, (0, 255, 255), thickness)
+    return bgr_frame
 
 
 def render_ar_display(prompt: str, name: str, transcript: str) -> np.ndarray:
@@ -122,16 +134,22 @@ class DisplayThread(threading.Thread):
         result_queue: "queue.Queue[Dict[str, Any]]",
         prompt_queue: "queue.Queue[Dict[str, str]]",
         transcript_queue: "queue.Queue[str]",
+        calibration_queue: "queue.Queue[Dict[str, Any]]",
+        calibration_result_queue: "queue.Queue[Dict[str, Any]]",
         shutdown_event: threading.Event,
     ) -> None:
         super().__init__(name="DisplayThread", daemon=True)
         self._result_queue = result_queue
         self._prompt_queue = prompt_queue
         self._transcript_queue = transcript_queue
+        self._calibration_queue = calibration_queue
+        self._calibration_result_queue = calibration_result_queue
         self._shutdown = shutdown_event
         self._current_prompt = ""
         self._current_name = ""
         self._current_transcript = ""
+        self._pending_calibration: Optional[Dict[str, Any]] = None
+        self._calibration_deadline: Optional[float] = None
 
     def run(self) -> None:
         """Display loop: pull latest state from queues, redraw both windows."""
@@ -147,12 +165,13 @@ class DisplayThread(threading.Thread):
                 pass  # Redraw with the previous frame/state.
 
             self._drain_updates()
+            self._poll_calibration()
 
             if result is not None:
-                cv2.imshow(
-                    config.MAIN_WINDOW_NAME,
-                    render_main_feed(result["frame"], result["faces"]),
-                )
+                feed = render_main_feed(result["frame"], result["faces"])
+                if self._pending_calibration is not None:
+                    feed = render_calibration_prompt(feed, self._pending_calibration["name"])
+                cv2.imshow(config.MAIN_WINDOW_NAME, feed)
             cv2.imshow(
                 config.AR_WINDOW_NAME,
                 render_ar_display(
@@ -160,12 +179,43 @@ class DisplayThread(threading.Thread):
                 ),
             )
 
-            if cv2.waitKey(1) & 0xFF == ord("q"):
+            key = cv2.waitKey(1) & 0xFF
+            if key == ord("q"):
                 logger.info("'q' pressed — shutting down")
                 self._shutdown.set()
+            elif self._pending_calibration is not None:
+                if key == ord("y"):
+                    self._resolve_calibration(accepted=True)
+                elif key == ord("n"):
+                    self._resolve_calibration(accepted=False)
+                elif time.monotonic() >= self._calibration_deadline:
+                    logger.info("Calibration prompt for '%s' timed out", self._pending_calibration["name"])
+                    self._resolve_calibration(accepted=False)
 
         cv2.destroyAllWindows()
         logger.info("Display thread exited")
+
+    def _poll_calibration(self) -> None:
+        """Pick up a pending confirm/reject request, if none is active."""
+        if self._pending_calibration is not None:
+            return
+        try:
+            self._pending_calibration = self._calibration_queue.get_nowait()
+        except queue.Empty:
+            return
+        self._calibration_deadline = time.monotonic() + config.FACE_CALIBRATION_PROMPT_TIMEOUT_SECONDS
+        logger.info("Calibration: is this '%s'? (y/n)", self._pending_calibration["name"])
+
+    def _resolve_calibration(self, accepted: bool) -> None:
+        """Send the user's answer back to the recognition thread."""
+        pending = self._pending_calibration
+        self._pending_calibration = None
+        self._calibration_deadline = None
+        try:
+            self._calibration_result_queue.put_nowait({**pending, "accepted": accepted})
+        except queue.Full:
+            pass
+        logger.info("Calibration for '%s': %s", pending["name"], "confirmed" if accepted else "declined")
 
     def _drain_updates(self) -> None:
         """Absorb any pending prompt/transcript updates (keep only latest)."""

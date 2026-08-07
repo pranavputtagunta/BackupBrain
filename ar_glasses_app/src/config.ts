@@ -8,7 +8,7 @@ export const CONFIG = {
    * Replace with your laptop's LAN IP — find it with `ipconfig` (Windows)
    * or `ifconfig` (macOS/Linux). Phone and laptop must share a network.
    */
-  WORKER_URL: "http://192.168.1.100:8000",
+  WORKER_URL: "http://10.0.0.162:8000",
 
   /**
    * Optional worker auth token.

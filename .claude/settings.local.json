@@ -1,0 +1,7 @@
+{
+  "permissions": {
+    "allow": [
+      "PowerShell(& \".\\\\.venv\\\\Scripts\\\\python.exe\" \"C:\\\\Users\\\\siddh\\\\AppData\\\\Local\\\\Temp\\\\claude\\\\c--Users-siddh-Downloads-BackupBrain\\\\bbba2b90-266f-40e7-bd33-963cf04260cd\\\\scratchpad\\\\probe_cameras.py\")"
+    ]
+  }
+}

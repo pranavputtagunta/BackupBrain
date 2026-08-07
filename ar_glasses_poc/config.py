@@ -20,6 +20,10 @@ FACE_MATCH_TOLERANCE = 0.6        # face_recognition distance threshold (lower =
 FACE_DETECTION_MODEL = "hog"      # "hog" (CPU-friendly) or "cnn" (GPU)
 KNOWN_FACES_DIR = "data/known_faces"
 
+# --- Face calibration (confirm-and-snapshot) ---
+FACE_CALIBRATION_TARGET_PHOTOS = 4          # stop asking once a person has this many enrolled photos
+FACE_CALIBRATION_PROMPT_TIMEOUT_SECONDS = 8  # auto-decline if the user doesn't answer in time
+
 # --- RAG / LLM ---
 MEMORIES_DIR = "data/memories"
 GEMINI_MODEL = "gemini-3.5-flash"  # Google Gemini model

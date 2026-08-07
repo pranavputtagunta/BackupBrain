@@ -55,7 +55,7 @@ export function useDisplayBridge(payload: DisplayPayload): BridgeDiagnostics {
   // immediately instead of waiting for the next change.
   const payloadRef = useRef<DisplayPayload>(payload);
   const connectStartedAtRef = useRef<number | null>(null);
-  const reconnectDelayRef = useRef(CONFIG.GLASSES_RECONNECT_MS);
+  const reconnectDelayRef = useRef<number>(CONFIG.GLASSES_RECONNECT_MS);
   const helloReceivedRef = useRef(false);
 
   // Keep one auto-reconnecting socket for the app's lifetime.

@@ -6,6 +6,8 @@ Wires the four pipeline modules together with queues and threads:
     [voice]   --transcript_queue-------------------------------^
     [voice]   --latest_transcript (LatestValue)--> [rag]  (retrieval query)
     [recognition] --rag_queue--> [rag] --prompt_queue--> [display]
+    [recognition] --calibration_queue--> [display]
+    [display] --calibration_result_queue--> [recognition]
 
 Modules never import each other; all wiring happens here. The
 latest_transcript holder exists because transcript_queue is consumed by
@@ -48,14 +50,31 @@ def main() -> None:
     transcript_queue: "queue.Queue" = queue.Queue(maxsize=config.TRANSCRIPT_QUEUE_SIZE)
     rag_queue: "queue.Queue" = queue.Queue(maxsize=config.RAG_QUEUE_SIZE)
     prompt_queue: "queue.Queue" = queue.Queue(maxsize=config.RAG_QUEUE_SIZE)
+    # Only one confirm/reject calibration prompt is ever in flight at a time.
+    calibration_queue: "queue.Queue" = queue.Queue(maxsize=1)
+    calibration_result_queue: "queue.Queue" = queue.Queue(maxsize=1)
     latest_transcript = LatestValue()
 
     threads = [
         CaptureThread(WebcamSource(), frame_queue, shutdown_event),
-        FaceRecognitionThread(frame_queue, result_queue, rag_queue, shutdown_event),
+        FaceRecognitionThread(
+            frame_queue,
+            result_queue,
+            rag_queue,
+            calibration_queue,
+            calibration_result_queue,
+            shutdown_event,
+        ),
         RagThread(rag_queue, prompt_queue, shutdown_event, latest_transcript=latest_transcript),
         VoiceThread(transcript_queue, shutdown_event, latest_transcript=latest_transcript),
-        DisplayThread(result_queue, prompt_queue, transcript_queue, shutdown_event),
+        DisplayThread(
+            result_queue,
+            prompt_queue,
+            transcript_queue,
+            calibration_queue,
+            calibration_result_queue,
+            shutdown_event,
+        ),
     ]
 
     logger.info("Starting %d pipeline threads", len(threads))
