@@ -357,13 +357,14 @@
       {
         id: "p1-recog",
         name: "Face Recognition",
-        meta: "Known-face DB, matching, cooldown trigger",
+        meta: "Known-face DB, matching, stability + cooldown trigger",
         phase: "phase1",
         status: "done",
         x: 280, y: 50,
         does: [
           "Loads known face encodings from local data folders.",
           "Performs periodic detection and identity matching.",
+          "Requires a consecutive-frame streak (temporal smoothing) before an identity is trusted.",
           "Triggers RAG only on cooldown-safe known detections."
         ],
         files: [
@@ -371,8 +372,29 @@
           "ar_glasses_poc/setup_faces.py"
         ],
         next: [
-          "Add temporal smoothing to reduce flicker.",
-          "Add multi-frame confidence hysteresis before prompt switch."
+          "Tune FACE_STABILITY_MIN_STREAK / FACE_MATCH_TOLERANCE against real demo footage."
+        ]
+      },
+      {
+        id: "p1-calibration",
+        name: "Face Calibration (Confirm & Learn)",
+        meta: "Yes/no prompt folds new photos into live recognition",
+        phase: "phase1",
+        status: "done",
+        x: 280, y: 170,
+        does: [
+          "Asks a quick yes/no confirmation the first few times a known person is re-detected.",
+          "On 'yes', crops and saves the frame, then folds it into live encodings immediately — no restart needed.",
+          "Auto-declines if unanswered within a timeout; stops once a person reaches the target photo count."
+        ],
+        files: [
+          "ar_glasses_poc/modules/face_recognition_module.py",
+          "ar_glasses_poc/modules/display.py",
+          "ar_glasses_poc/tests/test_calibration.py"
+        ],
+        next: [
+          "Move the confirm/reject UI to a caregiver-facing screen in the Phase 2 app — today it's on the shared desktop Main Feed window, which isn't patient-safe long-term.",
+          "Log accept/reject rates to catch a person whose photos keep getting rejected."
         ]
       },
       {
@@ -393,7 +415,7 @@
           "ar_glasses_poc/data/memories/sarah.json"
         ],
         next: [
-          "Add transcript writeback into memory store.",
+          "Wire live transcript writeback into the desktop PoC's own loop — today append_memory_event is only called from the Phase 2 worker.",
           "Add stronger prompt safety formatting constraints."
         ]
       },
@@ -406,6 +428,7 @@
         x: 760, y: 50,
         does: [
           "Renders camera annotations and fixed-size AR text canvas.",
+          "Overlays the yes/no calibration confirmation prompt on the Main Feed window (never on the AR/patient-facing canvas).",
           "Represents the reference output for hardware display.",
           "Combines prompt, name, and transcript into single HUD payload."
         ],
@@ -509,15 +532,15 @@
       },
       {
         id: "next-mem",
-        name: "Next: Memory Writeback",
-        meta: "Persist transcript events into memory store",
+        name: "Memory Writeback (append_memory_event)",
+        meta: "Transcript events -> memory JSON + periodic summaries",
         phase: "phase2",
-        status: "next",
+        status: "done",
         x: 40, y: 270,
         does: [
-          "Turn transcript stream into durable memory events.",
-          "Promote recent conversation highlights into retrieval context.",
-          "Improve future prompt relevance from fresh conversation data."
+          "Appends transcript text into a person's memory JSON, deduping consecutive repeats.",
+          "Compacts recent conversations into conversation_summaries every N events.",
+          "Called today from the Phase 2 worker's POST /memory-event endpoint — not yet wired into the desktop PoC's own live loop."
         ],
         files: [
           "main.py",
@@ -525,9 +548,8 @@
           "ar_glasses_app/src/hooks/useTranscription.ts"
         ],
         next: [
-          "Define schema for memory events.",
-          "Implement append and summarize pipeline.",
-          "Gate writes by speaker confidence and privacy rules."
+          "Wire live desktop-PoC transcripts into append_memory_event too (today only the worker path calls it).",
+          "Gate writes by speaker confidence and privacy rules before persisting."
         ]
       },
       {
@@ -560,6 +582,8 @@
       ["p1-recog", "p1-rag"],
       ["p1-rag", "p1-display"],
       ["p1-capture", "p1-display"],
+      ["p1-recog", "p1-calibration"],
+      ["p1-calibration", "p1-display"],
       ["p2-app", "p2-worker"],
       ["p2-worker", "p2-app"],
       ["p2-app", "p3-bridge"],
