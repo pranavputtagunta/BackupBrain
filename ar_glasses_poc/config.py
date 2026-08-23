@@ -15,9 +15,14 @@ FLIP_HORIZONTAL = True  # Mirror the feed to match real-world perspective
 # --- Face recognition ---
 INFERENCE_EVERY_N_FRAMES = 5      # Run recognition on every Nth frame
 FACE_COOLDOWN_SECONDS = 10        # Re-trigger RAG only after this many seconds
+FACE_STABILITY_MIN_STREAK = 2     # Require this many consecutive hits before identity is trusted
 FACE_MATCH_TOLERANCE = 0.6        # face_recognition distance threshold (lower = stricter)
 FACE_DETECTION_MODEL = "hog"      # "hog" (CPU-friendly) or "cnn" (GPU)
 KNOWN_FACES_DIR = "data/known_faces"
+
+# --- Face calibration (confirm-and-snapshot) ---
+FACE_CALIBRATION_TARGET_PHOTOS = 4          # stop asking once a person has this many enrolled photos
+FACE_CALIBRATION_PROMPT_TIMEOUT_SECONDS = 8  # auto-decline if the user doesn't answer in time
 
 # --- RAG / LLM ---
 MEMORIES_DIR = "data/memories"
@@ -25,6 +30,7 @@ GEMINI_MODEL = "gemini-3.5-flash"  # Google Gemini model
 OLLAMA_MODEL = "llama3.2"         # Fallback local model served by ollama
 OLLAMA_URL = "http://localhost:11434/api/generate"
 LLM_TIMEOUT_SECONDS = 20
+MEMORY_SUMMARIZE_AFTER_EVENTS = 5  # Create a compact summary every N transcript events
 LLM_SYSTEM_PROMPT = (
     "You are a memory assistant for an Alzheimer's patient. Given facts about "
     "the person in front of them, generate a single warm, clear, 1-2 sentence "

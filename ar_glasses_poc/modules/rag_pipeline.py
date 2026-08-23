@@ -275,6 +275,10 @@ def _build_candidates(
         else:
             candidates.append(Candidate(text=text, kind="fact"))
 
+    summaries = memories.get("conversation_summaries") or []
+    if summaries:
+        always.append("Conversation summaries: " + " | ".join(summaries))
+
     for raw in memories.get("recent_conversations") or []:
         text, timestamp = _normalize_conversation(raw)
         if text:
@@ -449,20 +453,22 @@ def _generate_fallback(memories: Dict[str, Any]) -> str:
     return prompt
 
 
-def generate_memory_prompt(name: str, transcript: str = "") -> str:
+def generate_memory_prompt(
+    name: str, memories_dir: str = config.MEMORIES_DIR, transcript: str = ""
+) -> str:
     """Full RAG flow for one person: load -> retrieve -> generate.
 
     `transcript` is the latest live conversation snippet; when present it
     drives retrieval so the prompt reflects what's being discussed right
     now. Empty transcript (cold start) uses a generic query instead.
     """
-    memories = load_memories(name)
+    memories = load_memories(name, memories_dir)
     if memories is None:
         return f"This is {name}."
     query_text = transcript.strip() or config.RAG_COLD_START_QUERY_TEMPLATE.format(
         name=memories.get("name", name)
     )
-    context = _select_context(name, memories, query_text)
+    context = _select_context(name, memories, query_text, memories_dir)
 
     prompt = _generate_via_gemini(context)
     if prompt:
@@ -476,6 +482,76 @@ def generate_memory_prompt(name: str, transcript: str = "") -> str:
 
     logger.info("No LLM available; using offline template for '%s'", name)
     return _generate_fallback(memories)
+
+
+def append_memory_event(
+    name: str,
+    transcript_text: str,
+    memories_dir: str = config.MEMORIES_DIR,
+    max_recent: int = 20,
+) -> bool:
+    """Persist one transcript event into the person's memory JSON.
+
+    Returns True when the memory file was updated, False when the input
+    was empty or duplicate and no write was needed.
+    """
+    normalized_name = name.strip().lower()
+    clean_text = transcript_text.strip()
+    if not normalized_name or not clean_text:
+        return False
+
+    os.makedirs(memories_dir, exist_ok=True)
+    path = os.path.join(memories_dir, f"{normalized_name}.json")
+    memories = load_memories(normalized_name, memories_dir) or {
+        "name": normalized_name.capitalize(),
+        "relationship": "",
+        "last_interaction": "",
+        "facts": [],
+        "conversation_summaries": [],
+        "recent_conversations": [],
+    }
+
+    # Normalize to plain text: existing entries may be old-style bare strings
+    # or richer {"text": ..., "timestamp": ...} objects (hand-authored seed
+    # data). This function only ever appends plain strings, so once touched
+    # here an entry's timestamp (if any) isn't preserved.
+    conversations = [
+        text for text, _ in (_normalize_conversation(raw) for raw in memories.get("recent_conversations") or [])
+        if text
+    ]
+    if conversations and conversations[-1].strip().lower() == clean_text.lower():
+        return False
+
+    conversations.append(clean_text)
+    memories["recent_conversations"] = conversations[-max_recent:]
+    memories["last_interaction"] = time.strftime("%Y-%m-%d %H:%M")
+
+    summaries = list(memories.get("conversation_summaries") or [])
+    if len(conversations) % config.MEMORY_SUMMARIZE_AFTER_EVENTS == 0:
+        summaries.append(_summarize_recent_conversations(conversations[-config.MEMORY_SUMMARIZE_AFTER_EVENTS :]))
+        memories["conversation_summaries"] = summaries[-10:]
+
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(memories, f, indent=2)
+    except OSError:
+        logger.exception("Failed to write memory file %s", path)
+        return False
+
+    logger.info("Saved memory event for '%s'", normalized_name)
+    return True
+
+
+def _summarize_recent_conversations(conversations: List[str]) -> str:
+    """Create a compact deterministic summary of recent transcript events."""
+    compact: List[str] = []
+    for entry in conversations:
+        words = entry.split()
+        if len(words) <= 12:
+            compact.append(entry)
+        else:
+            compact.append(" ".join(words[:12]) + "...")
+    return "Recent: " + " | ".join(compact)
 
 
 class RagThread(threading.Thread):
