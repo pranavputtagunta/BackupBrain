@@ -33,6 +33,10 @@ networkx==3.6.1
 numba==0.66.0
 numpy==2.4.4
 openai-whisper==20250625
+faster-whisper==1.2.1
+# huggingface-hub 1.x requires click>=8.4.2, which conflicts with the
+# click==8.3.3 platformio needs below. Keep hub on 0.x.
+huggingface-hub==0.36.2
 opencv-python==4.13.0.92
 packaging==26.2
 pillow==12.2.0

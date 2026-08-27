@@ -5,6 +5,10 @@ Loads a known-faces database from disk, consumes RGB frames from
 results (frame + face list) to `result_queue`. Newly recognized faces
 (first sighting, or reappearance after the cooldown window) are also
 pushed to `rag_queue` so the RAG pipeline can generate a memory prompt.
+
+The name of whoever is currently on camera is additionally mirrored
+into an optional `LatestValue` holder, so the voice thread can tag its
+transcripts with a speaker without consuming from `result_queue`.
 """
 
 from __future__ import annotations
@@ -21,6 +25,7 @@ import face_recognition
 import numpy as np
 
 import config
+from shared_state import LatestValue
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +103,7 @@ class FaceRecognitionThread(threading.Thread):
         shutdown_event: threading.Event,
         known_faces: Optional[Dict[str, List[np.ndarray]]] = None,
         known_faces_dir: str = config.KNOWN_FACES_DIR,
+        latest_identity: Optional[LatestValue] = None,
     ) -> None:
         super().__init__(name="FaceRecognitionThread", daemon=True)
         self._frame_queue = frame_queue
@@ -106,6 +112,9 @@ class FaceRecognitionThread(threading.Thread):
         self._calibration_queue = calibration_queue
         self._calibration_result_queue = calibration_result_queue
         self._shutdown = shutdown_event
+        # Falls back to a private holder so _recognize() can publish
+        # unconditionally even when no consumer was wired up.
+        self._latest_identity = latest_identity if latest_identity is not None else LatestValue()
         self._known_faces_dir = known_faces_dir
         self._known = known_faces if known_faces is not None else load_known_faces(known_faces_dir)
         # Flat arrays for fast vectorized distance comparison.
@@ -156,6 +165,7 @@ class FaceRecognitionThread(threading.Thread):
         boxes = face_recognition.face_locations(rgb_frame, model=config.FACE_DETECTION_MODEL)
         if not boxes:
             self._update_name_streaks(set())
+            self._latest_identity.set("")
             return []
         encodings = face_recognition.face_encodings(rgb_frame, boxes)
 
@@ -195,7 +205,29 @@ class FaceRecognitionThread(threading.Thread):
                     "new_detection": new_detection,
                 }
             )
+        self._publish_identity(faces)
         return faces
+
+    def _publish_identity(self, faces: List[Dict[str, Any]]) -> None:
+        """Mirror the currently-trusted person's name into `latest_identity`.
+
+        Only streak-gated names reach here: anything that has not yet hit
+        `config.FACE_STABILITY_MIN_STREAK` consecutive hits was already
+        rewritten to "Unknown" in `_recognize`, so a single misrecognized
+        frame can never misattribute a conversation to the wrong person.
+        With several trusted people in frame the closest match wins; ""
+        means nobody trusted is on camera.
+
+        Attribution limitation: downstream this tags EVERY transcript with
+        whoever is on camera — including the patient's own words, and
+        including speech from someone standing off-frame. Real speaker
+        diarization is out of scope for this PoC.
+        """
+        trusted = [face for face in faces if face["name"] != "Unknown"]
+        if not trusted:
+            self._latest_identity.set("")
+            return
+        self._latest_identity.set(max(trusted, key=lambda face: face["confidence"])["name"])
 
     def _update_name_streaks(self, known_names_in_frame: Set[str]) -> None:
         """Maintain per-name consecutive-hit counters for temporal smoothing."""

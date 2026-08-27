@@ -11,3 +11,17 @@ python-dotenv
 openai-whisper
 sounddevice
 scipy
+
+# faster-whisper is installed for its bundled Silero VAD ONLY, not for
+# transcription. Measured on this hardware, its engine runs 0.774s per 3s
+# chunk on CPU against openai-whisper's 0.079s on GPU, and putting it on the
+# GPU would require CUDA 12 cuBLAS (~1.2 GB) beside this project's CUDA 13
+# torch. The VAD is what was wanted: it rejects the room tone that makes
+# Whisper invent text, which an energy threshold cannot.
+faster-whisper>=1.2
+
+# PIN, DO NOT RELAX: huggingface-hub 1.x requires click>=8.4.2, but
+# platformio (the Phase 3 ESP32 toolchain, see ../requirements.txt) requires
+# click<8.4. Those are mutually exclusive. hub 0.x has no click dependency
+# and satisfies faster-whisper's "huggingface-hub>=0.21" just fine.
+huggingface-hub<1.0

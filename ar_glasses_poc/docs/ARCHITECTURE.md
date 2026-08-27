@@ -36,15 +36,25 @@ flowchart LR
     VT["VoiceThread"]
     DT["DisplayThread<br/>Main Feed + AR sim"]
 
+    MW["MemoryWriterThread"]
+
     CT -->|frame_queue| FR
     FR -->|result_queue| DT
     FR -->|"rag_queue: name"| RT
     RT -->|prompt_queue| DT
     VT -->|transcript_queue| DT
     VT -.->|"LatestValue: transcript"| RT
+    FR -.->|"LatestValue: identity"| VT
+    VT -->|"memory_queue: name, text"| MW
+    MW -->|append| MEM[("data/memories/*.json")]
     FR -->|"calibration_queue: crop, name"| DT
     DT -->|"calibration_result_queue: accept/reject"| FR
 ```
+
+`MemoryWriterThread` closes the learning loop: what gets said while a
+recognized person is present becomes part of that person's stored memory, and
+therefore part of what retrieval can surface next time. It runs on its own
+thread so JSON writes never block the cv2 GUI loop.
 
 The calibration pair (bottom two edges) is the newest addition to this
 architecture — a closed loop where the display thread hands a user decision
@@ -84,7 +94,10 @@ right before `cv2.imshow()` in `display.py`.
 |---|---|---|---|---|
 | [`capture.py`](../modules/capture.py) | Read webcam frames, flip, BGR→RGB | — | `frame_queue` | `WEBCAM_INDEX`, `FRAME_WIDTH/HEIGHT`, `FLIP_HORIZONTAL` |
 | [`face_recognition_module.py`](../modules/face_recognition_module.py) | Detect + match faces, temporal smoothing, trigger RAG, run calibration | `frame_queue`, `calibration_result_queue` | `result_queue`, `rag_queue`, `calibration_queue` | `INFERENCE_EVERY_N_FRAMES`, `FACE_MATCH_TOLERANCE`, `FACE_STABILITY_MIN_STREAK`, `FACE_COOLDOWN_SECONDS`, `FACE_CALIBRATION_TARGET_PHOTOS` |
-| [`rag_pipeline.py`](../modules/rag_pipeline.py) | Load memories, rank retrieval candidates, call an LLM, cache per cooldown | `rag_queue` | `prompt_queue` | `RAG_TOP_K`, `RAG_MIN_SIMILARITY_THRESHOLD`, `GEMINI_MODEL`, `OLLAMA_MODEL` |
+| [`rag_pipeline.py`](../modules/rag_pipeline.py) | Load memories, rank retrieval candidates, drive the backend chain, cache by provenance | `rag_queue` | `prompt_queue` | `RAG_TOP_K`, `RAG_PROMPT_CACHE_SECONDS`, `LLM_BACKEND_ORDER` |
+| [`providers.py`](../modules/providers.py) | Swappable generation + embedding backends, per-provider cache, circuit breaker | — | — | `LLM_BACKEND_ORDER`, `EMBEDDING_BACKEND_ORDER`, `LLM_BREAKER_*` |
+| [`text_ranking.py`](../modules/text_ranking.py) | Word-level tokenizer + TF-IDF ranking (no dependencies, no network) | — | — | — |
+| [`memory_writer.py`](../modules/memory_writer.py) | Persist transcripts to the speaker's memory file | `memory_queue` | `data/memories/*.json` | `MEMORY_MAX_RECENT_CONVERSATIONS` |
 | [`voice.py`](../modules/voice.py) | Capture audio, VAD gate, transcribe | — | `transcript_queue`, `LatestValue` | `WHISPER_MODEL`, `AUDIO_CHUNK_SECONDS`, `VAD_RMS_THRESHOLD` |
 | [`display.py`](../modules/display.py) | Render both windows, handle keys, drive shutdown | `result_queue`, `prompt_queue`, `transcript_queue`, `calibration_queue` | `calibration_result_queue`, `shutdown_event` | `AR_DISPLAY_WIDTH/HEIGHT`, `FACE_CALIBRATION_PROMPT_TIMEOUT_SECONDS` |
 
@@ -106,10 +119,10 @@ flowchart LR
         KFF["photo1.jpg, photo2.jpg, ...<br/>calibrated1.jpg, calibrated2.jpg, ..."]
     end
     subgraph MM["data/memories/&lt;name&gt;.json"]
-        MMF["name, relationship, last_interaction<br/>facts, recent_conversations<br/>conversation_summaries, related_people"]
+        MMF["name, relationship, last_interaction<br/>facts, recent_conversations<br/>related_people"]
     end
     subgraph EE["data/memories/&lt;name&gt;.embeddings.json"]
-        EEF["sha256(candidate text) -&gt; vector<br/>model, dimensionality"]
+        EEF["models: { model key: {<br/>dimensionality,<br/>sha256(text) -&gt; vector } }"]
     end
 
     KFF -->|"same &lt;name&gt; key"| MMF
@@ -126,14 +139,16 @@ flowchart LR
   strings or richer objects, mixed freely, via the normalization helpers
   (`rag_pipeline.py:68-93`): `facts` (`{text, important}`),
   `recent_conversations` (`{text, timestamp}`), `related_people`
-  (`{name, note, primary}`). `conversation_summaries` is a plain list of
-  strings, machine-written by `append_memory_event` (§5) — never
-  hand-authored.
-- **`memories/<name>.embeddings.json`** — a sidecar cache mapping
-  `sha256(text)` to its embedding vector, tagged with the embedding model
-  and dimensionality it was built with. A model/dimension mismatch
-  invalidates the whole cache rather than risk mixing incompatible vectors
-  (`rag_pipeline.py:131-154`).
+  (`{name, note, primary}`). `conversation_summaries` is a legacy field: still
+  read if a file has one, never written any more (see §5.5).
+- **`memories/<name>.embeddings.json`** — a sidecar cache with **one section
+  per embedding model**, each mapping `sha256(text)` to its vector and tagged
+  with the dimensionality it was built at. Sectioning matters because the
+  pipeline may alternate providers: the earlier single-model layout discarded
+  the entire cache whenever the configured model changed, so alternating would
+  have forced a full re-embed on every switch. A dimensionality mismatch now
+  discards only the affected section. Legacy single-model files are migrated on
+  first read.
 
 ## 5. Runtime workflows
 
@@ -196,40 +211,67 @@ misrecognized frame doesn't flicker the display or fire a spurious RAG call.
 
 #### 5.2.1 RAG retrieval internals
 
-The retrieval step is the least linear part of the pipeline — it has three
-possible paths (online-ranked, embedding-failed-fallback, no-key-fallback)
-that converge before generation:
+Retrieval and generation are two independent backend chains. Each tries its
+providers in configured order and stops at the first that answers.
 
 ```mermaid
 flowchart TD
-    A["generate_memory_prompt(name, transcript)"] --> B["load_memories(name)"]
+    A["generate_memory_prompt_detailed(name, transcript)"] --> B["load_memories(name)"]
     B --> C["_build_candidates():<br/>always-include lines vs. candidate pool"]
     C --> D{"any candidates?"}
     D -- no --> Z["context = always-include lines only"]
-    D -- yes --> E{"GEMINI_API_KEY set?"}
-    E -- no --> F["_select_offline():<br/>recent-N conversations + 1 related person"]
-    E -- yes --> G["embed query text + candidate texts<br/>(cache-first, batched)"]
-    G --> H{"embedding call succeeded?"}
-    H -- no --> F
-    H -- yes --> I["cosine similarity<br/>(dot product, both L2-normalized)"]
-    I --> J["keep top RAG_TOP_K<br/>above RAG_MIN_SIMILARITY_THRESHOLD"]
-    F --> K["_format_context(always_lines, selected)"]
-    J --> K
-    Z --> L["context string"]
+    D -- yes --> E["_rank_candidates(): try EMBEDDING_BACKEND_ORDER"]
+    E --> F["GeminiEmbedder<br/>floor 0.60"]
+    F -- fails --> G["OllamaEmbedder (embeddinggemma)<br/>floor 0.35"]
+    G -- fails --> H["TfidfRanker (lexical, always works)<br/>floor 0.10"]
+    F & G & H --> I["keep top RAG_TOP_K above THAT provider's floor"]
+    I --> K["_format_context()"]
+    Z --> L["context string + selected candidates"]
     K --> L
-    L --> M{"Gemini call succeeds?"}
-    M -- yes --> N["return Gemini-phrased prompt"]
-    M -- no --> O{"ollama reachable?"}
-    O -- yes --> P["return ollama-phrased prompt"]
-    O -- no --> Q["return offline template<br/>e.g. 'This is John, your son.'"]
+    L --> M["try LLM_BACKEND_ORDER"]
+    M --> N["GeminiGenerator (10s, breaker)"]
+    N -- fails --> O["OllamaGenerator (gemma4:e2b, ~2.5s)"]
+    O -- fails --> P["_generate_fallback(memories, selected)<br/>template filled from top-ranked candidate"]
+    N & O & P --> Q["PromptResult(text, source)"]
 ```
 
-The "always-include" lines (name, relationship, last interaction, and any
-fact flagged `"important": true`) bypass ranking entirely — they're in every
-prompt regardless of what's being discussed. Only the remaining facts,
+Three properties of this design are load-bearing:
+
+**A provider is chosen once per retrieval, for both query and candidates.** A
+cosine between a Gemini query vector and an embeddinggemma candidate vector is
+a number but not a similarity, so a mid-flight failure re-does *both* sides
+with the next provider rather than blending vector spaces.
+
+**The similarity floor belongs to the provider, not the pipeline.** Measured on
+real memory data, `gemini-embedding-001` scores land in 0.548-0.708 while
+`embeddinggemma:300m` spreads over 0.132-0.474. A single global constant cannot
+suit both — the previous global 0.5 sat *below* Gemini's noise floor, so it
+never rejected a candidate and `RAG_TOP_K` silently did all the filtering.
+
+**The result carries its provenance.** `PromptResult.source` tells the caller
+whether a real model or the template answered, which is what lets `RagThread`
+cache a good answer for 90s but a degraded one for only 3s. Without that
+distinction, a single API timeout pinned the template on the display for a full
+cooldown.
+
+The always-include block (name, relationship, last interaction, and any fact
+flagged `"important": true`) bypasses ranking entirely. Only remaining facts,
 conversation history, and related-people notes compete for the ranked slots,
 which is what keeps an unrelated family member out of the prompt unless the
 live conversation is actually about them.
+
+**Circuit breaker.** A slow primary is worse than an absent one: with a fixed
+deadline against a service whose median response exceeds it, every call pays
+the full timeout and never gets an answer. After `LLM_BREAKER_FAILURES`
+consecutive failures the backend is skipped for `LLM_BREAKER_COOLDOWN_SECONDS`,
+then one probe call tests recovery. Errors known to be permanent (429 quota,
+400 argument) open it immediately, since retrying cannot help.
+
+> **Deadline trap:** the Gemini API rejects any deadline below **10s** with a
+> `400 INVALID_ARGUMENT`, returned instantly. A sub-minimum value does not
+> "fail fast to the local model" — it disables Gemini outright while looking
+> like an ordinary fallback in the logs. `config.GEMINI_MIN_DEADLINE_SECONDS`
+> records the floor and `providers.py` clamps to it with a warning.
 
 ### 5.3 Calibration (confirm-and-learn) — already implemented
 
@@ -272,50 +314,142 @@ photos.
 ```mermaid
 sequenceDiagram
     participant Mic as Microphone
+    participant CB as PortAudio callback
     participant VT as VoiceThread
-    participant W as Whisper (local model)
+    participant W as Whisper (GPU)
     participant DT as DisplayThread
-    participant RT as RagThread
+    participant MW as MemoryWriterThread
 
-    loop every AUDIO_CHUNK_SECONDS
-        Mic->>VT: sd.rec() chunk
-        VT->>VT: rms_energy(audio)
-        alt energy < VAD_RMS_THRESHOLD
-            VT->>VT: skip chunk (avoids hallucinated text on silence)
-        else energy >= VAD_RMS_THRESHOLD
-            VT->>W: model.transcribe(audio, fp16=False)
-            W-->>VT: text
-            VT->>DT: transcript_queue.put(text)
-            VT->>RT: LatestValue.set(text) — non-consuming
+    loop continuously, never pausing
+        Mic->>CB: 100 ms block
+        CB->>VT: blocks queue
+    end
+    VT->>VT: accumulate to AUDIO_CHUNK_SECONDS
+    VT->>VT: gate 1 - rms_energy
+    alt below VAD_RMS_THRESHOLD
+        VT->>VT: drop (digital silence)
+    else
+        VT->>VT: gate 2 - Silero VAD (~5 ms)
+        alt no speech regions
+            VT->>VT: drop (room tone / noise)
+        else
+            VT->>W: model.transcribe()
+            W-->>VT: text + per-segment confidence
+            VT->>VT: gate 3 - is_hallucination()
+            alt low confidence
+                VT->>VT: drop, log at INFO
+            else
+                VT->>DT: transcript_queue
+                VT->>MW: memory_queue (tagged with latest_identity)
+                VT->>VT: LatestValue.set() for retrieval
+            end
         end
     end
 ```
+
+**Capture is continuous.** Audio arrives on a PortAudio callback thread while
+this thread transcribes, so nothing is missed. The previous design recorded a
+window, waited, then transcribed — leaving a gap in which no audio was
+captured, clipping any word that spanned it.
+
+**Three gates, cheapest first.** Everything that survives becomes a retrieval
+query *and* is written verbatim into a person's permanent memory file, so a
+false positive is expensive and easy to miss.
+
+| gate | cost | catches |
+|---|---|---|
+| `rms_energy` | ~free | digital silence |
+| Silero VAD | ~5 ms | room tone that clears any energy threshold |
+| `is_hallucination` | free (reuses Whisper output) | speech-like noise that reached the decoder |
+
+**Gate 1 must be calibrated to the microphone, and set LOW.** Its only job is
+to avoid paying for a VAD call on digital silence; Silero makes the real
+decision. Setting it near speech level silently discards audio before the VAD
+ever sees it. Measured on the Logi C310 webcam mic with
+[`scripts/diagnose_audio.py`](../scripts/diagnose_audio.py):
+
+| | RMS |
+|---|---|
+| room tone / silence | 0.0000 - 0.0028 |
+| normal speech | 0.0115 - 0.0202 |
+| **threshold** | **0.004** |
+
+The original 0.0100 sat almost *at* speech level on this mic, so anything
+softer than a clear sentence vanished with no log line. Re-run the diagnostic
+after changing microphones and set the value between the two measured bands.
+
+Gate 2 is the one that matters. A live session produced "regular oven",
+"Crack-pitch-up." and "I can't see any momentum. In your dog reaction." from an
+empty room; all cleared the RMS gate. Silero VAD is a real neural speech
+detector rather than an energy heuristic, and 30 seconds of quiet-room audio
+now yields zero transcripts where it previously yielded fluent nonsense.
+
+**Why openai-whisper and not faster-whisper.** Only faster-whisper's *VAD* is
+used; its transcription engine is deliberately unused. Measured on this
+hardware:
+
+| engine | device | per 3 s chunk |
+|---|---|---|
+| openai-whisper | GPU | **0.079 s** |
+| faster-whisper | CPU float32 | 0.774 s |
+| faster-whisper | CPU int8 | 3.536 s |
+
+Putting faster-whisper on the GPU needs CUDA 12 cuBLAS (~1.2 GB) alongside
+this project's CUDA 13 torch, for a gain on a stage that is ~1.7% of pipeline
+latency. Both gates fail *open*: a missing or broken VAD weakens filtering
+rather than silently muting the microphone.
+
+> **Dependency pin:** `huggingface-hub` must stay on 0.x. Version 1.x requires
+> `click>=8.4.2`, while `platformio` (the Phase 3 ESP32 toolchain) requires
+> `click<8.4` — mutually exclusive. hub 0.x has no click dependency and
+> satisfies faster-whisper's `huggingface-hub>=0.21`.
 
 ### 5.5 Memory write-back (`append_memory_event`)
 
 ```mermaid
 flowchart TD
-    A["append_memory_event(name, transcript_text)"] --> B{"name or text empty?"}
-    B -- yes --> Z1["return False — no write"]
-    B -- no --> C["load memories, or seed a starter dict"]
-    C --> D["normalize recent_conversations to plain text"]
-    D --> E{"last entry == new text?"}
-    E -- yes --> Z2["return False — dedupe consecutive repeats"]
-    E -- no --> F["append text, trim to last max_recent,<br/>update last_interaction timestamp"]
-    F --> G{"len(conversations) %<br/>MEMORY_SUMMARIZE_AFTER_EVENTS == 0?"}
-    G -- yes --> H["_summarize_recent_conversations():<br/>compact into conversation_summaries, trim to 10"]
-    G -- no --> I["write JSON to data/memories/&lt;name&gt;.json"]
-    H --> I
-    I --> J["return True"]
+    A["VoiceThread transcribes a chunk"] --> B{"latest_identity is a<br/>streak-gated name?"}
+    B -- "no / Unknown" --> Z0["drop - never guess an attribution"]
+    B -- yes --> C["memory_queue.put((name, text))"]
+    C --> D["MemoryWriterThread"]
+    D --> E{"name or text empty?"}
+    E -- yes --> Z1["return False"]
+    E -- no --> F["load memories, or seed a starter dict"]
+    F --> G{"last entry == new text?"}
+    G -- yes --> Z2["return False - dedupe consecutive repeats"]
+    G -- no --> H["append, trim to MEMORY_MAX_RECENT_CONVERSATIONS,<br/>update last_interaction"]
+    H --> I["write data/memories/&lt;name&gt;.json"]
 ```
 
-**This function exists in `rag_pipeline.py` but the PoC's own `main.py` and
-`voice.py` never call it** — the desktop demo's live transcript is displayed
-and used for retrieval, but never written back into a person's memory file.
-The only current caller is the Phase 2 FastAPI worker (§7), which calls it
-from a `POST /memory-event` endpoint. Something to be aware of if extending
-the PoC: the write-back capability already exists, it's just not wired into
-the live desktop loop yet.
+This loop is **wired into the running PoC** (`main.py` starts
+`MemoryWriterThread` as a sixth thread). It is also still called by the Phase 2
+FastAPI worker's `POST /memory-event`.
+
+**Conversations are stored raw and never summarized.** An earlier design wrote
+periodic compact summaries, which was removed for three reasons: retrieval
+scores each conversation individually, so summaries add nothing a ranked query
+cannot reach; a summary could only enter the prompt through the *always-include*
+block, i.e. unranked, so it injected noise into every prompt regardless of
+relevance; and the trigger was derived from a list length that the retention
+trim clamps, so it silently stopped firing forever once a person reached the
+cap. Retention is now the memory horizon on its own, and it is deliberately
+large — scoring N candidates is a single matvec, and `RAG_TOP_K` still bounds
+what reaches the LLM.
+
+Files written by the old scheme still load: `conversation_summaries` is read if
+present, just never written.
+
+**Attribution limitation.** `latest_identity` is published only on frames where
+recognition actually runs (every `INFERENCE_EVERY_N_FRAMES`), and only for names
+that already passed `FACE_STABILITY_MIN_STREAK`. That gate is what stops a
+single misrecognized frame from writing a real memory onto the wrong person's
+file. But it means the identity attached to a transcript can lag a real-world
+speaker change, and it compounds with `AUDIO_CHUNK_SECONDS`: a 3-second chunk
+spanning someone walking out of frame is attributed to whoever was on camera
+when the chunk *ended*. More fundamentally, this records **what was said while
+this person was present**, not **what this person said** — the patient's own
+speech is attributed to whoever they are looking at. Real speaker diarization is
+out of scope for the PoC.
 
 ### 5.6 Display render loop & shutdown
 

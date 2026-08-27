@@ -29,7 +29,6 @@ never called on every detection.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import os
@@ -37,11 +36,12 @@ import queue
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
 import config
+from modules import providers
 from shared_state import LatestValue
 
 logger = logging.getLogger(__name__)
@@ -103,132 +103,6 @@ class Candidate:
     timestamp: Optional[str] = None
     source_name: Optional[str] = None
     display: Optional[str] = None
-
-
-# --- Embedding cache --------------------------------------------------------
-# Sidecar file per person: {"model": ..., "dimensionality": ..., "vectors":
-# {sha256(text): [floats]}}. Machine-managed derived data (gitignored).
-
-def _hash_text(text: str) -> str:
-    """Stable cache key for one candidate text."""
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-def _embedding_cache_path(name: str, memories_dir: str = config.MEMORIES_DIR) -> str:
-    """Path of the per-person embedding sidecar file."""
-    return os.path.join(memories_dir, f"{name}{config.EMBEDDING_CACHE_SUFFIX}")
-
-
-def _empty_cache() -> Dict[str, Any]:
-    """Fresh cache structure matching current config."""
-    return {
-        "model": config.EMBEDDING_MODEL,
-        "dimensionality": config.EMBEDDING_DIMENSIONALITY,
-        "vectors": {},
-    }
-
-
-def _load_embedding_cache(name: str, memories_dir: str = config.MEMORIES_DIR) -> Dict[str, Any]:
-    """Load the sidecar cache; empty cache on missing/malformed/mismatched.
-
-    A stored model or dimensionality that differs from the current config
-    invalidates the whole cache — mixing vectors of different models or
-    dimensions would silently corrupt cosine similarity.
-    """
-    path = _embedding_cache_path(name, memories_dir)
-    if not os.path.isfile(path):
-        return _empty_cache()
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            cache = json.load(f)
-    except (json.JSONDecodeError, OSError):
-        logger.warning("Malformed embedding cache %s; rebuilding", path)
-        return _empty_cache()
-    if (
-        cache.get("model") != config.EMBEDDING_MODEL
-        or cache.get("dimensionality") != config.EMBEDDING_DIMENSIONALITY
-        or not isinstance(cache.get("vectors"), dict)
-    ):
-        logger.info("Embedding cache %s is stale (model/dims changed); rebuilding", path)
-        return _empty_cache()
-    return cache
-
-
-def _save_embedding_cache(
-    name: str, cache: Dict[str, Any], memories_dir: str = config.MEMORIES_DIR
-) -> None:
-    """Persist the sidecar cache; failures are logged, never fatal."""
-    path = _embedding_cache_path(name, memories_dir)
-    try:
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(cache, f)
-    except OSError:
-        logger.exception("Failed to write embedding cache %s", path)
-
-
-def _embed_texts(texts: List[str], task_type: str) -> Optional[List[np.ndarray]]:
-    """Embed texts in one batched Gemini call; None if unavailable/failed.
-
-    Returned vectors are L2-normalized: gemini-embedding-001 does not
-    pre-normalize outputs truncated below 3072 dims, and normalizing an
-    already-unit vector is a no-op, so we always normalize.
-    """
-    if not os.environ.get("GEMINI_API_KEY"):
-        return None
-    try:
-        from google import genai
-        from google.genai import types
-
-        client = genai.Client(
-            http_options=types.HttpOptions(timeout=config.EMBEDDING_TIMEOUT_SECONDS * 1000)
-        )
-        response = client.models.embed_content(
-            model=config.EMBEDDING_MODEL,
-            contents=texts,
-            config=types.EmbedContentConfig(
-                task_type=task_type,
-                output_dimensionality=config.EMBEDDING_DIMENSIONALITY,
-            ),
-        )
-        vectors: List[np.ndarray] = []
-        for embedding in response.embeddings:
-            vector = np.asarray(embedding.values, dtype=np.float64)
-            norm = np.linalg.norm(vector)
-            vectors.append(vector / norm if norm > 0 else vector)
-        return vectors
-    except Exception:
-        logger.exception("Embedding call failed")
-        return None
-
-
-def _get_cached_or_embed(
-    name: str, texts: List[str], memories_dir: str = config.MEMORIES_DIR
-) -> Optional[Dict[str, np.ndarray]]:
-    """Map each text to its embedding, hitting the sidecar cache first.
-
-    Only cache misses trigger an API call (one batched call for all of
-    them). Returns None wholesale if that call fails — the caller then
-    falls back to offline selection rather than mixing partial state.
-    """
-    cache = _load_embedding_cache(name, memories_dir)
-    vectors: Dict[str, np.ndarray] = {}
-    misses: List[str] = []
-    for text in texts:
-        cached = cache["vectors"].get(_hash_text(text))
-        if cached is not None:
-            vectors[text] = np.asarray(cached, dtype=np.float64)
-        elif text not in misses:
-            misses.append(text)
-
-    if misses:
-        embedded = _embed_texts(misses, config.EMBEDDING_TASK_TYPE_DOCUMENT)
-        if embedded is None:
-            return None
-        for text, vector in zip(misses, embedded):
-            vectors[text] = vector
-            cache["vectors"][_hash_text(text)] = vector.tolist()
-        _save_embedding_cache(name, cache, memories_dir)
-    return vectors
 
 
 # --- Candidate building and selection ---------------------------------------
@@ -349,151 +223,197 @@ def _format_context(always_lines: List[str], selected: List[Candidate]) -> str:
     return "\n".join(lines)
 
 
+def _rank_candidates(
+    name: str,
+    candidates: List[Candidate],
+    query_text: str,
+    memories_dir: str,
+    apply_floor: bool = True,
+) -> Optional[List[Candidate]]:
+    """Score and filter candidates with the first working provider.
+
+    Providers are tried in `config.EMBEDDING_BACKEND_ORDER`. Each attempt
+    embeds the query and the candidates together, so a single retrieval never
+    mixes vector spaces; if a provider fails, the next one redoes *both*
+    sides. Returns None only when every provider failed.
+
+    The floor comes from the provider rather than a global constant: the
+    usable cosine range differs by model (Gemini clusters at 0.548-0.708,
+    embeddinggemma spreads over 0.132-0.474), so one number cannot fit both.
+    """
+    texts = [c.text for c in candidates]
+    for provider in providers.build_similarity_providers():
+        scores = provider.similarities(name, query_text, texts, memories_dir)
+        if scores is None:
+            continue
+        floor = provider.min_similarity_threshold if apply_floor else 0.0
+        selected = [
+            candidates[i]
+            for i in np.argsort(-scores)[: config.RAG_TOP_K]
+            if scores[i] >= floor
+        ]
+        logger.info(
+            "Retrieval for '%s' via %s: kept %d/%d (floor %.2f%s, best %.3f)",
+            name, provider.name, len(selected), len(candidates), floor,
+            "" if apply_floor else " - cold start, floor waived", float(scores.max()),
+        )
+        return selected
+    return None
+
+
 def _select_context(
     name: str,
     memories: Dict[str, Any],
     query_text: str,
     memories_dir: str = config.MEMORIES_DIR,
-) -> str:
-    """Retrieval-aware replacement for the old flatten-everything step."""
+    has_query: bool = True,
+) -> Tuple[str, List[Candidate]]:
+    """Assemble the LLM context, returning it with the candidates it chose.
+
+    `has_query` is False on a cold start (nobody has spoken yet). The
+    similarity floor is then waived: with no conversation to be relevant to,
+    ranking still orders the candidates sensibly but the absolute scores are
+    meaningless, and applying a floor to them returns nothing at all.
+
+    The selected candidates come back alongside the string because the
+    offline template needs them too — it used to discard retrieval entirely
+    and fall back to name/relationship, wasting the work just done.
+    """
     always_lines, candidates = _build_candidates(name, memories, memories_dir)
     if not candidates:
-        return "\n".join(always_lines)
+        return "\n".join(always_lines), []
 
-    if not os.environ.get("GEMINI_API_KEY"):
-        selected = _select_offline(candidates, config.RAG_OFFLINE_RECENT_CONVERSATIONS)
-        return _format_context(always_lines, selected)
-
-    query_vectors = _embed_texts([query_text], config.EMBEDDING_TASK_TYPE_QUERY)
-    vectors = (
-        _get_cached_or_embed(name, [c.text for c in candidates], memories_dir)
-        if query_vectors is not None
-        else None
+    selected = _rank_candidates(
+        name, candidates, query_text, memories_dir, apply_floor=has_query
     )
-    if query_vectors is None or vectors is None:
-        logger.info("Embedding unavailable; using offline selection for '%s'", name)
+    if selected is None:
+        logger.info("All similarity providers failed; recency selection for '%s'", name)
         selected = _select_offline(candidates, config.RAG_OFFLINE_RECENT_CONVERSATIONS)
-        return _format_context(always_lines, selected)
-
-    # Both sides are L2-normalized, so dot product == cosine similarity.
-    matrix = np.stack([vectors[c.text] for c in candidates])
-    similarities = matrix @ query_vectors[0]
-    selected = [
-        candidates[i]
-        for i in np.argsort(-similarities)[: config.RAG_TOP_K]
-        if similarities[i] >= config.RAG_MIN_SIMILARITY_THRESHOLD
-    ]
-    logger.debug(
-        "Retrieval for '%s': kept %d/%d candidates (query: %.60r)",
-        name,
-        len(selected),
-        len(candidates),
-        query_text,
-    )
-    return _format_context(always_lines, selected)
+    return _format_context(always_lines, selected), selected
 
 
 # --- Prompt generation ------------------------------------------------------
 
-def _generate_via_gemini(context: str) -> Optional[str]:
-    """Call the Gemini API; returns None if unavailable or on error."""
-    if not os.environ.get("GEMINI_API_KEY"):
-        return None
-    try:
-        from google import genai
-        from google.genai import types
+@dataclass
+class PromptResult:
+    """A generated prompt plus which backend produced it.
 
-        client = genai.Client(http_options=types.HttpOptions(timeout=config.LLM_TIMEOUT_SECONDS * 1000))
-        response = client.models.generate_content(
-            model=config.GEMINI_MODEL,
-            contents=context,
-            config=types.GenerateContentConfig(system_instruction=config.LLM_SYSTEM_PROMPT),
-        )
-        return (response.text or "").strip() or None
-    except Exception:
-        logger.exception("Gemini call failed")
-        return None
+    The source matters downstream: a template fallback must not be cached as
+    long as a real answer, or one transient API failure pins a degraded
+    prompt on the patient's display for a full cooldown.
+    """
+
+    text: str
+    source: str  # "gemini" | "ollama" | "template"
+
+    @property
+    def from_llm(self) -> bool:
+        """True when a language model produced this, not the template."""
+        return self.source != "template"
 
 
-def _generate_via_ollama(context: str) -> Optional[str]:
-    """Call a local ollama server; returns None if unreachable or on error."""
-    try:
-        import urllib.request
+def _generate_fallback(memories: Dict[str, Any], selected: Sequence[Candidate] = ()) -> str:
+    """Deterministic template used when no LLM answers.
 
-        payload = json.dumps(
-            {
-                "model": config.OLLAMA_MODEL,
-                "system": config.LLM_SYSTEM_PROMPT,
-                "prompt": context,
-                "stream": False,
-            }
-        ).encode("utf-8")
-        request = urllib.request.Request(
-            config.OLLAMA_URL, data=payload, headers={"Content-Type": "application/json"}
-        )
-        with urllib.request.urlopen(request, timeout=config.LLM_TIMEOUT_SECONDS) as response:
-            body = json.loads(response.read().decode("utf-8"))
-        return (body.get("response") or "").strip() or None
-    except Exception:
-        logger.debug("Ollama not reachable or call failed", exc_info=True)
-        return None
-
-
-def _generate_fallback(memories: Dict[str, Any]) -> str:
-    """Offline template prompt so the pipeline works without any LLM."""
+    Fills from the highest-ranked retrieval candidate rather than discarding
+    it. Full sentences are deliberate: a switch to terse keywords mid-session
+    is jarring for a cognitively impaired reader, and this template cannot
+    fabricate anything because it only interpolates stored fields.
+    """
     name = memories.get("name", "someone you know")
     relationship = memories.get("relationship")
-    last = memories.get("last_interaction")
     prompt = f"This is {name}"
     if relationship:
         prompt += f", your {relationship}"
     prompt += "."
+
+    for candidate in selected:
+        if candidate.kind == "conversation":
+            prompt += f" You last talked about {_lower_first(candidate.text)}."
+            return prompt
+    for candidate in selected:
+        if candidate.kind == "fact":
+            prompt += f" {name.split()[0]} {_lower_first(candidate.text)}."
+            return prompt
+
+    last = memories.get("last_interaction")
     if last:
         prompt += f" You last connected: {last}."
     return prompt
 
 
-def generate_memory_prompt(
+def _lower_first(text: str) -> str:
+    """Lowercase the first letter so a stored line reads mid-sentence."""
+    stripped = text.strip().rstrip(".")
+    return stripped[:1].lower() + stripped[1:] if stripped else stripped
+
+
+def generate_memory_prompt_detailed(
     name: str, memories_dir: str = config.MEMORIES_DIR, transcript: str = ""
-) -> str:
+) -> PromptResult:
     """Full RAG flow for one person: load -> retrieve -> generate.
 
     `transcript` is the latest live conversation snippet; when present it
-    drives retrieval so the prompt reflects what's being discussed right
-    now. Empty transcript (cold start) uses a generic query instead.
+    drives retrieval so the prompt reflects what is being discussed right
+    now. An empty transcript (cold start) uses a generic query instead.
+
+    Generation backends are tried in `config.LLM_BACKEND_ORDER`. The first
+    gets `LLM_PRIMARY_TIMEOUT_SECONDS` so a slow primary fails fast to the
+    next rather than stalling the display; the last gets the full
+    `LLM_TIMEOUT_SECONDS` because there is nothing after it but the template.
     """
     memories = load_memories(name, memories_dir)
     if memories is None:
-        return f"This is {name}."
-    query_text = transcript.strip() or config.RAG_COLD_START_QUERY_TEMPLATE.format(
+        return PromptResult(f"This is {name}.", "template")
+
+    spoken = transcript.strip()
+    query_text = spoken or config.RAG_COLD_START_QUERY_TEMPLATE.format(
         name=memories.get("name", name)
     )
-    context = _select_context(name, memories, query_text, memories_dir)
+    context, selected = _select_context(
+        name, memories, query_text, memories_dir, has_query=bool(spoken)
+    )
 
-    prompt = _generate_via_gemini(context)
-    if prompt:
-        logger.info("Prompt for '%s' generated via Gemini", name)
-        return prompt
-
-    prompt = _generate_via_ollama(context)
-    if prompt:
-        logger.info("Prompt for '%s' generated via ollama", name)
-        return prompt
+    chain = providers.build_generators()
+    for index, generator in enumerate(chain):
+        is_last = index == len(chain) - 1
+        timeout = config.LLM_TIMEOUT_SECONDS if is_last else config.LLM_PRIMARY_TIMEOUT_SECONDS
+        text = generator.generate(context, config.LLM_SYSTEM_PROMPT, timeout)
+        if text:
+            logger.info("Prompt for '%s' generated via %s", name, generator.name)
+            return PromptResult(text, generator.name)
 
     logger.info("No LLM available; using offline template for '%s'", name)
-    return _generate_fallback(memories)
+    return PromptResult(_generate_fallback(memories, selected), "template")
+
+
+def generate_memory_prompt(
+    name: str, memories_dir: str = config.MEMORIES_DIR, transcript: str = ""
+) -> str:
+    """Backward-compatible wrapper returning just the prompt text.
+
+    The repo-root FastAPI worker imports this signature; keep it stable.
+    """
+    return generate_memory_prompt_detailed(name, memories_dir, transcript).text
 
 
 def append_memory_event(
     name: str,
     transcript_text: str,
     memories_dir: str = config.MEMORIES_DIR,
-    max_recent: int = 20,
+    max_recent: int = config.MEMORY_MAX_RECENT_CONVERSATIONS,
 ) -> bool:
     """Persist one transcript event into the person's memory JSON.
 
     Returns True when the memory file was updated, False when the input
     was empty or duplicate and no write was needed.
+
+    Conversations are stored raw and never summarized. Retrieval scores
+    them individually, and a summary would have to enter the prompt through
+    the always-include block -- unranked -- so summarizing actively hurt
+    precision while losing detail. `max_recent` is therefore the real memory
+    horizon, and it is large: scoring N candidates is a single matvec, and
+    RAG_TOP_K still bounds what reaches the LLM.
     """
     normalized_name = name.strip().lower()
     clean_text = transcript_text.strip()
@@ -507,7 +427,6 @@ def append_memory_event(
         "relationship": "",
         "last_interaction": "",
         "facts": [],
-        "conversation_summaries": [],
         "recent_conversations": [],
     }
 
@@ -526,11 +445,6 @@ def append_memory_event(
     memories["recent_conversations"] = conversations[-max_recent:]
     memories["last_interaction"] = time.strftime("%Y-%m-%d %H:%M")
 
-    summaries = list(memories.get("conversation_summaries") or [])
-    if len(conversations) % config.MEMORY_SUMMARIZE_AFTER_EVENTS == 0:
-        summaries.append(_summarize_recent_conversations(conversations[-config.MEMORY_SUMMARIZE_AFTER_EVENTS :]))
-        memories["conversation_summaries"] = summaries[-10:]
-
     try:
         with open(path, "w", encoding="utf-8") as f:
             json.dump(memories, f, indent=2)
@@ -542,26 +456,40 @@ def append_memory_event(
     return True
 
 
-def _summarize_recent_conversations(conversations: List[str]) -> str:
-    """Create a compact deterministic summary of recent transcript events."""
-    compact: List[str] = []
-    for entry in conversations:
-        words = entry.split()
-        if len(words) <= 12:
-            compact.append(entry)
-        else:
-            compact.append(" ".join(words[:12]) + "...")
-    return "Recent: " + " | ".join(compact)
+def memories_fingerprint(name: str, memories_dir: str = config.MEMORIES_DIR) -> float:
+    """Modification time of a person's memory file; 0.0 if absent.
+
+    Used as a cheap change token so a cached prompt survives exactly as long
+    as its inputs do. `append_memory_event` rewrites the file, so any new
+    conversation bumps this and invalidates the prompt built without it.
+    """
+    try:
+        return os.path.getmtime(os.path.join(memories_dir, f"{name}.json"))
+    except OSError:
+        return 0.0
 
 
 class RagThread(threading.Thread):
     """Async RAG worker.
 
-    Consumes person names from `rag_queue` (pushed by the recognition
-    thread on new detections), generates a memory prompt — using the
-    latest live transcript as the retrieval query when available — and
-    pushes {"name": ..., "prompt": ...} to `prompt_queue` for the
-    display. Prompts are cached per person for the cooldown duration.
+    Consumes person names from `rag_queue` (pushed by the recognition thread
+    on new detections), generates a memory prompt -- using the latest live
+    transcript as the retrieval query when available -- and pushes
+    {"name": ..., "prompt": ...} to `prompt_queue` for the display.
+
+    Caching is keyed on everything that can change the answer: the person,
+    the transcript driving retrieval, and the memory file's mtime. While all
+    three hold steady the cached prompt is reused indefinitely, because
+    regenerating identical inputs can only produce the same sentence. The
+    recognition thread re-triggers every FACE_COOLDOWN_SECONDS regardless, so
+    without this a person simply sitting in frame would cost a model call
+    every cooldown forever.
+
+    Template fallbacks are the one exception: they expire after
+    `RAG_FALLBACK_CACHE_SECONDS` so a transient backend failure cannot pin a
+    degraded prompt on the display. That is what used to happen -- a timeout
+    left "This is Pranav, your friend." on screen until an unrelated new
+    detection happened to fire.
     """
 
     def __init__(
@@ -570,13 +498,16 @@ class RagThread(threading.Thread):
         prompt_queue: "queue.Queue[Dict[str, str]]",
         shutdown_event: threading.Event,
         latest_transcript: Optional[LatestValue] = None,
+        memories_dir: str = config.MEMORIES_DIR,
     ) -> None:
         super().__init__(name="RagThread", daemon=True)
         self._rag_queue = rag_queue
         self._prompt_queue = prompt_queue
         self._shutdown = shutdown_event
         self._latest_transcript = latest_transcript if latest_transcript is not None else LatestValue()
-        self._cache: Dict[str, tuple[str, float]] = {}  # name -> (prompt, time.monotonic() reading)
+        self._memories_dir = memories_dir
+        # (name, transcript, memories mtime) -> (result, monotonic timestamp)
+        self._cache: Dict[Tuple[str, str, float], Tuple[PromptResult, float]] = {}
 
     def run(self) -> None:
         """Worker loop: serve prompt requests until shutdown."""
@@ -586,18 +517,46 @@ class RagThread(threading.Thread):
             except queue.Empty:
                 continue
 
-            now = time.monotonic()
-            cached = self._cache.get(name)
-            if cached and now - cached[1] < config.FACE_COOLDOWN_SECONDS:
-                prompt = cached[0]
-                logger.debug("Using cached prompt for '%s'", name)
-            else:
-                transcript = str(self._latest_transcript.get() or "")
-                prompt = generate_memory_prompt(name, transcript=transcript)
-                self._cache[name] = (prompt, now)
+            transcript = str(self._latest_transcript.get() or "").strip()
+            key = (name, transcript, memories_fingerprint(name, self._memories_dir))
+            result = self._lookup(key)
+            if result is None:
+                result = generate_memory_prompt_detailed(
+                    name, self._memories_dir, transcript=transcript
+                )
+                # Re-read the fingerprint: generation is slow enough that a
+                # conversation may have been written while it ran, and storing
+                # under the stale key would serve an outdated prompt.
+                fresh_key = (name, transcript, memories_fingerprint(name, self._memories_dir))
+                self._cache[fresh_key] = (result, time.monotonic())
+                self._prune()
 
             try:
-                self._prompt_queue.put_nowait({"name": name, "prompt": prompt})
+                self._prompt_queue.put_nowait({"name": name, "prompt": result.text})
             except queue.Full:
                 logger.warning("Prompt queue full; dropping prompt for '%s'", name)
         logger.info("RAG thread exited")
+
+    def _lookup(self, key: Tuple[str, str, float]) -> Optional[PromptResult]:
+        """Return the cached prompt for these exact inputs, if still valid."""
+        entry = self._cache.get(key)
+        if entry is None:
+            return None
+        result, stored_at = entry
+        if not result.from_llm:
+            # Degraded answer: retry soon rather than waiting for a change.
+            if time.monotonic() - stored_at >= config.RAG_FALLBACK_CACHE_SECONDS:
+                return None
+        logger.info(
+            "Reusing %s prompt for '%s' (inputs unchanged)", result.source, key[0]
+        )
+        return result
+
+    def _prune(self) -> None:
+        """Bound the cache; every new transcript adds a key."""
+        if len(self._cache) <= config.RAG_PROMPT_CACHE_ENTRIES:
+            return
+        for stale in sorted(self._cache, key=lambda k: self._cache[k][1])[
+            : len(self._cache) - config.RAG_PROMPT_CACHE_ENTRIES
+        ]:
+            del self._cache[stale]

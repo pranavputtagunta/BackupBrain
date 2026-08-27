@@ -11,7 +11,8 @@ Run with:
 Endpoints:
     GET  /health                 — liveness + pipeline status
     POST /recognize              — JPEG upload -> recognized faces
-    GET  /memory-prompt/{name}   — RAG memory prompt (cached per cooldown)
+    GET  /memory-prompt/{name}   — RAG memory prompt (cached per cooldown;
+                                   optional ?transcript= drives retrieval)
     POST /transcribe             — audio upload -> Whisper transcript
     POST /memory-event           — persist transcript snippet to memory store
 """
@@ -48,7 +49,7 @@ from modules.voice import rms_energy  # noqa: E402
 
 KNOWN_FACES_DIR = os.path.join(POC_DIR, "data", "known_faces")
 MEMORIES_DIR = os.path.join(POC_DIR, "data", "memories")
-API_CONTRACT_VERSION = "2026-07-17"
+API_CONTRACT_VERSION = "2026-08-26"
 WORKER_API_TOKEN = os.environ.get("BACKUPBRAIN_API_TOKEN", "").strip()
 
 
@@ -146,7 +147,10 @@ class PipelineState:
         self.known_encodings: List[np.ndarray] = []
         self.whisper_model: Optional[Any] = None
         self.whisper_error: Optional[str] = None
-        self.prompt_cache: Dict[str, Tuple[str, float]] = {}
+        # Keyed by (name, retrieval transcript) — the transcript is part of
+        # the key because it changes what the RAG pipeline retrieves, so a
+        # cold-start prompt must never be served for a live transcript.
+        self.prompt_cache: Dict[Tuple[str, str], Tuple[str, float]] = {}
         self.prompt_lock = threading.Lock()
         self.metrics: Dict[str, int] = {
             "recognize_requests": 0,
@@ -249,13 +253,24 @@ async def recognize(
 @app.get("/memory-prompt/{name}", response_model=PromptResponse)
 def memory_prompt(
     name: str,
+    transcript: str = "",
     _auth: None = Depends(_require_api_token),
 ) -> PromptResponse:
-    """Generate (or serve cached) RAG memory prompt for a known person."""
+    """Generate (or serve cached) RAG memory prompt for a known person.
+
+    The optional `?transcript=` query parameter is the latest live
+    conversation snippet; when supplied it becomes the semantic retrieval
+    query, so the prompt reflects what is being discussed right now.
+    Omitting it keeps the previous cold-start behaviour.
+    """
     name = name.strip().lower()
+    # Same normalization generate_memory_prompt applies, so keys that
+    # produce identical retrieval collapse onto one cache entry.
+    transcript = transcript.strip()
+    cache_key = (name, transcript)
     now = time.time()
     with state.prompt_lock:
-        cached = state.prompt_cache.get(name)
+        cached = state.prompt_cache.get(cache_key)
         if cached and now - cached[1] < config.FACE_COOLDOWN_SECONDS:
             return PromptResponse(
                 name=name,
@@ -264,9 +279,9 @@ def memory_prompt(
                 contract_version=API_CONTRACT_VERSION,
             )
 
-    prompt = generate_memory_prompt(name, memories_dir=MEMORIES_DIR)
+    prompt = generate_memory_prompt(name, memories_dir=MEMORIES_DIR, transcript=transcript)
     with state.prompt_lock:
-        state.prompt_cache[name] = (prompt, now)
+        state.prompt_cache[cache_key] = (prompt, now)
     return PromptResponse(
         name=name,
         prompt=prompt,
@@ -332,7 +347,10 @@ def memory_event(
     if updated:
         state.metrics["memory_events_updated"] += 1
         with state.prompt_lock:
-            state.prompt_cache.pop(name, None)
+            # Cache keys are (name, transcript), so drop every transcript
+            # variant for this person — their memory file just changed.
+            for key in [k for k in state.prompt_cache if k[0] == name]:
+                state.prompt_cache.pop(key, None)
     else:
         state.metrics["memory_events_ignored"] += 1
     return MemoryEventResponse(
